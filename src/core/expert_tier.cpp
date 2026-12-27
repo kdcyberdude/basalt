@@ -226,10 +226,11 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     main_homes_ = p.main_homes;
     peer_compact_ = false;
     peer_init_room_.clear();
+    pin_map_reserve_ = pin_map_reserve;
     if (!peer_open(s_.gpus, err, pin_map_reserve)) return false;
     for (const auto& peer : peers_)
         peer_init_room_.push_back(peer->room() > pin_map_reserve ? peer->room() - pin_map_reserve : 0);
-    p.uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
+    p.uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.min_layer_slots() : peer_placement().homes;
     p.peer_slots = p.uniform_peer_slots;
     if (p.any_per_expert && !peers_.empty()) {
         const int est_off = std::min(n_expert_, s_.keep_homes ? p.main_homes : p.copies);
@@ -532,7 +533,11 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                                         : ((uint64_t) homes_.ram + ram_extra_fb) * p.one_each_ram);
         }
     }
-    if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
+    if (split_.non_uniform() && (homes_.main > 0 || homes_.file > 0 || p.any_per_expert || lead_on_ || s_.diag_tier_ram >= 0)) {
+        split_ = uniform_peer_per_.empty() ? core::policy::PeerSplit{} : core::policy::split_homes(uniform_peer_per_, peer_bw_);
+        homes_.peer = split_.on() ? std::min(homes_.peer, split_.total()) : homes_.peer;
+    }
+    if (split_.on() && !split_.non_uniform() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
     ram_places_ = 0;
@@ -586,27 +591,46 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                 if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
                     ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
     }
+    layer_ram_held_.clear();
+    layer_ram_places_.clear();
     shadow_places_ = 0;
     if (!peers_.empty() && homes_.peer > 0 && homes_.main == 0 && homes_.file == 0 &&
         !p.any_per_expert && !lead_on_ && !split_stage() && !p.unified && !ram_given &&
         p.one_each_ram > 0 && n_layers_ >= 8) {
         // Reserve spare pinned RAM places (leaving >= max(24 GiB, 1/8 usable) free for OS/KV cache)
         // as write-once peer shadows so promoted experts keep their RAM copy and re-evictions need 0 B D2H.
-        const uint64_t own_ram = (uint64_t) (homes_.ram + 1) * p.one_each_ram;
+        uint64_t own_ram = (uint64_t) (homes_.ram + 1) * p.one_each_ram;
+        if (split_.non_uniform()) {
+            own_ram = 0;
+            for (int l = 0; l < n_layers_; ++l)
+                own_ram += (uint64_t) (n_expert_ - peer_n(l) + 1) * s_.layers[(size_t) l].blob_bytes;
+        }
         const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
         const uint64_t keep_free = std::max<uint64_t>(24ull << 30, usable / 8);
         if (room > own_ram + keep_free) {
             const uint64_t extra_bytes = room - own_ram - keep_free;
-            const int fit = (int) std::min<uint64_t>((uint64_t) homes_.peer, extra_bytes / p.one_each_ram);
+            const int max_peer = split_.non_uniform() ? std::max(homes_.peer, split_.total()) : homes_.peer;
+            const int fit = (int) std::min<uint64_t>((uint64_t) max_peer, extra_bytes / p.one_each_ram);
             if (fit > 0) {
                 shadow_places_ = fit;
                 const uint64_t add_bytes = (uint64_t) shadow_places_ * p.one_each_ram;
-                update_est_ram(est_ram_bytes + add_bytes);
+                update_est_ram(own_ram + add_bytes);
                 basalt::log::info(s_.area.c_str(),
                                   "RAM expert tier: +%d peer shadow places/layer (+%.1f GiB) for zero-D2H peer moves",
                                   shadow_places_, (double) add_bytes / 1073741824.0);
             }
         }
+    }
+    if (split_.non_uniform()) {
+        layer_ram_held_.resize((size_t) n_layers_, 0);
+        layer_ram_places_.resize((size_t) n_layers_, 0);
+        uint64_t exact_ram = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            layer_ram_held_[(size_t) l] = n_expert_ - peer_n(l);
+            layer_ram_places_[(size_t) l] = layer_ram_held_[(size_t) l] + 1 + shadow_places_;
+            exact_ram += (uint64_t) layer_ram_places_[(size_t) l] * s_.layers[(size_t) l].blob_bytes;
+        }
+        update_est_ram(exact_ram);
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -739,7 +763,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                           commit_short ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
-        if (split_.on())
+        if (split_.non_uniform())
+            basalt::log::info(s_.area.c_str(), "peer GPU %d: %d experts (%.1f avg across %d layers)", peers_[c]->device(),
+                              split_.card_total[c], (double) split_.card_total[c] / (double) n_layers_, n_layers_);
+        else if (split_.on())
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (%d in each of %d layers)", peers_[c]->device(),
                               (long long) split_.per[c] * n_layers_, split_.per[c], n_layers_);
         else if (peers_.size() == 1)
@@ -747,6 +774,17 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         else
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
                               (long long) nl * homes_.peer, blocks_.lo[c], blocks_.hi[c] - 1);
+    }
+    if (split_.non_uniform()) {
+        int lo_p = split_.layer_slots(0), hi_p = lo_p;
+        for (int l = 1; l < n_layers_; ++l) {
+            lo_p = std::min(lo_p, split_.layer_slots(l));
+            hi_p = std::max(hi_p, split_.layer_slots(l));
+        }
+        basalt::log::info(s_.area.c_str(),
+                          "non-uniform peer split: %lld total peer slots (%.1f avg/layer, range %d-%d across %d layers)",
+                          (long long) split_.layer_lo.back(), (double) split_.layer_lo.back() / (double) n_layers_,
+                          lo_p, hi_p, n_layers_);
     }
     basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",
@@ -842,11 +880,19 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         blocks_.hi.push_back(p.end[c]);
         for (int l = p.first[c]; l < p.end[c]; ++l) layer_card_[(size_t) l] = (int) c - 1;
     }
+    fill_share_rates();
     // Split homes: card c's share of a layer is its block's bytes of the deal over one slot in every layer, so no card
     // holds more than the block deal gave it. The blocks stay as each layer's prompt-share card.
     split_ = {};
+    uniform_peer_per_.clear();
+    peer_bw_.clear();
     bool per_expert = false;
-    for (const ExpertTierSpec::Layer& el : s_.layers) per_expert = per_expert || el.has_per_expert();
+    bool all_same_blob = n_layers_ > 0;
+    const uint64_t blob0 = n_layers_ > 0 ? (s_.layers[0].blob_bytes + 255) / 256 * 256 : 0;
+    for (const ExpertTierSpec::Layer& el : s_.layers) {
+        per_expert = per_expert || el.has_per_expert();
+        all_same_blob = all_same_blob && ((el.blob_bytes + 255) / 256 * 256 == blob0);
+    }
     if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0 && !per_expert) {
         std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
         uint64_t all_unit = 0;
@@ -866,10 +912,52 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
                 for (size_t i = 1; i < s_.gpus.cards.size(); ++i)
                     if (s_.gpus.cards[i].device == pdev) bw[c] = s_.gpus.cards[i].info.mem_gbps;
             }
-            split_ = core::policy::split_homes(per, bw);
+            uniform_peer_per_ = per;
+            peer_bw_ = bw;
+            // Pack each peer card to its usable VRAM capacity (preserving full tune_share + ring-reduce d_acc
+            // headroom on fast x16 peers while reclaiming full idle VRAM on non-ring x8 peers) and apply damped
+            // layer_weights across all layers when every layer shares one blob size.
+            if (all_same_blob && blob0 > 0 && s_.gpus.given.empty() && n_layers_ >= 8) {
+                const double link0 = !card_rates_.empty() ? card_rates_[0].link0 : 0.0;
+                const uint64_t acc_keep = s_.share_max_tokens > 0
+                    ? (uint64_t) s_.share_max_tokens * (uint64_t) s_.n_embd * 4 + (80ull << 20)
+                    : 0;
+                // Keep enough headroom for tune_share's 16x4096 3x2 stage-buf upgrade (~164 MiB above base) + d_acc.
+                const uint64_t fast_share_keep = acc_keep > 0 ? acc_keep + (180ull << 20) : (32ull << 20);
+                std::vector<int> card_totals(per.size(), 0);
+                bool nu_ok = true;
+                int64_t sum_nu = 0, sum_uni = 0;
+                for (size_t c = 0; c < per.size() && c < peers_.size(); ++c) {
+                    const uint64_t raw_room = peers_[c]->room();
+                    const uint64_t eff_room = raw_room > pin_map_reserve_ ? raw_room - pin_map_reserve_ : 0;
+                    const bool fast_link = c >= card_rates_.size() || link0 <= 0.0 ||
+                                           card_rates_[c].link1 >= 0.70 * link0;
+                    const uint64_t extra_keep = fast_link ? fast_share_keep : (32ull << 20);
+                    const uint64_t keep_c = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) +
+                                            peer_prefill_keep(eff_room) +
+                                            (uint64_t) core::policy::kPeerFetchSlots * blob0 + extra_keep;
+                    const int fit_c = eff_room > keep_c ? (int) ((eff_room - keep_c) / blob0) : 0;
+                    const int uni_c = per[c] * n_layers_;
+                    card_totals[c] = std::max(uni_c, fit_c);
+                    if (card_totals[c] < n_layers_) nu_ok = false;
+                    sum_nu += card_totals[c];
+                    sum_uni += uni_c;
+                }
+                if (nu_ok && (sum_nu > sum_uni || !s_.layer_weights.empty())) {
+                    std::vector<float> pw;
+                    if ((int) s_.layer_weights.size() == n_layers_) {
+                        pw.resize((size_t) n_layers_, 1.0f);
+                        // Gentle 0.5 damping on top of layer_weights so hottest layers gain ~30 slots without starving valleys.
+                        for (int l = 0; l < n_layers_; ++l) pw[(size_t) l] = 0.5f + 0.5f * s_.layer_weights[(size_t) l];
+                    }
+                    const core::policy::PeerSplit nu =
+                        core::policy::split_homes_non_uniform(card_totals, n_layers_, n_expert_, pw, bw);
+                    if (nu.non_uniform()) split_ = nu;
+                }
+            }
+            if (!split_.on()) split_ = core::policy::split_homes(per, bw);
         }
     }
-    fill_share_rates();
     return true;
 }
 

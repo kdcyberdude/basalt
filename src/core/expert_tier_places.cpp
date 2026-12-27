@@ -16,6 +16,7 @@ uint8_t* ExpertTier::place_ptr(int layer, int place) const {
 }
 
 uint64_t ExpertTier::held_bytes(int layer) const {
+    if (!layer_ram_held_.empty()) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) layer_ram_held_[(size_t) layer];
     if (!exact_places(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
     uint64_t n = 0;
     for (int e = 0; e < n_expert_; ++e)
@@ -24,6 +25,7 @@ uint64_t ExpertTier::held_bytes(int layer) const {
 }
 
 uint64_t ExpertTier::ram_span(int layer) const {
+    if (!layer_ram_places_.empty()) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) layer_ram_places_[(size_t) layer];
     return exact_places(layer) ? place_off_[(size_t) layer].back()
                                : s_.layers[(size_t) layer].blob_bytes *
                                      (uint64_t) (cover_ + (ram_moves() ? 1 + shadow_places_ : 0));

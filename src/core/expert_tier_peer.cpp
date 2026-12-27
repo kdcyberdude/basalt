@@ -38,7 +38,8 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     int32_t slot = -1;
     best_stamp = ~0ull;
     best_looks = std::numeric_limits<uint16_t>::max();
-    for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
+    const int64_t lo = peer_lo(layer), hi = lo + peer_n(layer);
+    for (int64_t s = lo; s < hi; ++s) {
         const int32_t po = peer_owner_[(size_t) s];
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
@@ -58,7 +59,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)))
+    if (peer_n(layer) == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)))
         return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
@@ -97,7 +98,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
         to = place_ptr(layer, place);
     }
     // `slot` is global (peer_owner_'s); the card is told its own number for it
-    const int rank = (int) (slot - (int64_t) layer * homes_.peer);
+    const int rank = (int) (slot - peer_lo(layer));
     const int32_t local = peer_local_of(layer, rank);
     PeerMove mv{layer, e, out_e, local, place, to, src, in_bytes, out_bytes};
     mv.card = peer_card_of(layer, rank);
@@ -111,7 +112,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 }
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
-    if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
+    if (s_.diag_tier_frozen || peers_.empty() || peer_n(layer) == 0 || homes_.main != 0 || homes_.file != 0) return;
     if (lead_on_ || has_per_expert(layer) || !cuda_pinned(layer)) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
     if (obs < 8u || (obs & 3u) != 0u) return;
@@ -150,7 +151,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
         if (place < 0) return;
         to = place_ptr(layer, place);
     }
-    const int rank = (int) (slot - (int64_t) layer * homes_.peer);
+    const int rank = (int) (slot - peer_lo(layer));
     const int32_t local = peer_local_of(layer, rank);
     PeerMove mv{layer, hot_m, out_e, local, place, to, ram_ptr(layer, hot_m), slot_stride, out_bytes};
     mv.card = peer_card_of(layer, rank);

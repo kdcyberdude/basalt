@@ -46,13 +46,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ema_main_.assign((size_t) n_layers_, 0.0f);
         ema_peer_.assign((size_t) n_layers_, 0.0f);
         ema_obs_.assign((size_t) n_layers_, 0u);
-        peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
+        peer_owner_.assign((size_t) peer_total_slots(), -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
-                for (int s = 0; s < homes_.peer; ++s) {
-                    if (split_.on() && split_.card[(size_t) s] != c) continue;   // another card's slot
+                const int np = peer_n(l);
+                for (int s = 0; s < np; ++s) {
+                    if (split_.on() && (size_t) split_.card_of(l, s) != c) continue;   // another card's slot
                     const int64_t sz = (peer_compact_ && has_per_expert(l))
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
@@ -81,12 +82,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         double stripe_share = 0.0;
         const bool uniform = !peer_compact_ && !has_per_expert(l);
-        if (uniform && !lead_on_ && homes_.peer > 0 && !peers_.empty()) {
+        if (uniform && !lead_on_ && peer_n(l) > 0 && !peers_.empty()) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
             stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
             if (stripe_share > 0.0) {
-                if (split_.on() && split_.total() > 0) {
+                if (split_.non_uniform() && split_.layer_lo.back() > 0) {
+                    for (size_t c = 0; c < peers_.size() && c < split_.card_total.size(); ++c) {
+                        if (split_.card_total[c] > 0) {
+                            const double card_share = stripe_share * (double) split_.card_total[c] / (double) split_.layer_lo.back();
+                            peer_group_share[c] = std::max(peer_group_share[c], card_share);
+                        }
+                    }
+                } else if (split_.on() && split_.total() > 0) {
                     for (size_t c = 0; c < peers_.size() && c < split_.per.size(); ++c) {
                         if (split_.per[c] > 0) {
                             const double card_share = stripe_share * (double) split_.per[c] / (double) split_.total();
@@ -103,10 +111,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
             }
         }
+        core::policy::Homes hl = homes_;
+        if (split_.non_uniform()) {
+            hl.peer = peer_n(l);
+            hl.ram = n_expert_ - hl.main - hl.peer - hl.file;
+        }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
+            switch (core::policy::place_of_rank(hl, hl.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -136,7 +149,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     break;
                 }
                 case core::policy::Place::Peer: {
-                    const int32_t slot = (int32_t) ((int64_t) l * homes_.peer + n_peer);   // global
+                    const int32_t slot = (int32_t) (peer_lo(l) + n_peer);   // global
                     const int32_t local = peer_local_of(l, n_peer);
                     peers_[(size_t) peer_card_of(l, n_peer)]->admit(l, e, local);
                     ++n_peer;
@@ -176,8 +189,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     off.push_back(off.back() + bytes);
                 }
             } else if (ram_moves()) {
-                for (int s = 0; s < 1 + shadow_places_; ++s)
-                    free_places_[(size_t) l].push_back(cover_ + s);
+                const int held_n = !layer_ram_held_.empty() ? layer_ram_held_[(size_t) l] : cover_;
+                const int total_places = !layer_ram_places_.empty() ? layer_ram_places_[(size_t) l]
+                                                                    : cover_ + 1 + shadow_places_;
+                for (int s = held_n; s < total_places; ++s)
+                    free_places_[(size_t) l].push_back(s);
             }
         }
     }

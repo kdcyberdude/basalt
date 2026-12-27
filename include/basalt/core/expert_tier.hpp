@@ -866,8 +866,10 @@ private:
     bool home_swaps_ = false;               ///< a v8 tier with nothing in the file has the RAM for a free place of each swap size
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
-    int cover_ = 0;                         ///< experts per layer in the RAM tier
+    int cover_ = 0;                         ///< experts per layer in the RAM tier (max across layers when non-uniform)
     int shadow_places_ = 0;                 ///< extra RAM places per layer for zero-D2H write-once peer shadows
+    std::vector<int> layer_ram_held_;       ///< [layer] RAM experts held when peer counts vary by layer (empty = uniform)
+    std::vector<int> layer_ram_places_;     ///< [layer] total RAM places when peer counts vary by layer (empty = uniform)
     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
@@ -900,10 +902,20 @@ private:
     }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     core::policy::PeerSplit split_;               ///< split homes: every card holds a share of every layer (else empty)
+    uint64_t pin_map_reserve_ = 0;                ///< host-pinning headroom deducted during peer_open()
+    std::vector<int> uniform_peer_per_;           ///< uniform fallback split counts when non-uniform split falls back
+    std::vector<double> peer_bw_;                 ///< peer card memory bandwidths (GB/s) for weighted round robin
     /// The device address of (layer, e) on the second card holding it, or null.
     const uint8_t* peer_blob(int layer, int e) const;
+    int peer_n(int layer) const { return split_.non_uniform() ? split_.layer_slots(layer) : homes_.peer; }
+    int64_t peer_lo(int layer) const {
+        return split_.non_uniform() ? (int64_t) split_.global_lo(layer) : (int64_t) layer * homes_.peer;
+    }
+    int64_t peer_total_slots() const {
+        return split_.non_uniform() ? (int64_t) split_.layer_lo.back() : (int64_t) n_layers_ * homes_.peer;
+    }
     /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
-    int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
+    int peer_card_of(int layer, int n) const { return split_.on() ? split_.card_of(layer, n) : layer_card_[(size_t) layer]; }
     int32_t peer_local_of(int layer, int n) const {
         return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
     }

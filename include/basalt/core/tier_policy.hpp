@@ -477,16 +477,48 @@ inline int32_t local_slot(const PeerBlocks& b, int homes_peer, int layer, int n)
     return (int32_t) ((layer - b.lo[(size_t) owner_of(b, layer)]) * homes_peer + n);
 }
 
-/// Split homes: every second card holds a share of every layer's second-card homes, instead of a block of layers. The
-/// layer's peer rank n (0 <= n < total) goes to card `card[n]` as that card's `at[n]`-th slot of the layer, the same in every
-/// layer; card c numbers its own slots from 0, layer by layer, `per[c]` to a layer.
+/// Split homes: every second card holds a share of every layer's second-card homes, instead of a block of layers.
+/// In uniform mode (`layer_lo.empty()`), every layer has `card.size()` peer slots with card `card[n]` holding rank n
+/// at local slot `layer * per[c] + at[n]`. In non-uniform mode (`!layer_lo.empty()`), each layer l owns global slots
+/// `[layer_lo[l], layer_lo[l + 1])` with per-slot card `layer_card[g]` and card-local slot `layer_local[g]`, allowing
+/// every peer GPU to pack to its exact VRAM capacity and weight slots across layers by `layer_weights`.
 struct PeerSplit {
-    std::vector<int> per;        ///< [card] its slots in each layer
-    std::vector<uint8_t> card;   ///< [n] the card holding peer rank n of a layer
-    std::vector<int> at;         ///< [n] which of that card's slots in the layer it takes
-    bool on() const { return !card.empty(); }
-    int total() const { return (int) card.size(); }
-    int32_t local(int layer, int n) const { return (int32_t) ((int64_t) layer * per[card[(size_t) n]] + at[(size_t) n]); }
+    std::vector<int> per;              ///< [card] its uniform slots per layer (or avg slots/layer when non-uniform)
+    std::vector<uint8_t> card;         ///< [n] the card holding peer rank n of a layer (uniform mode)
+    std::vector<int> at;               ///< [n] which of that card's slots in the layer it takes (uniform mode)
+    std::vector<int> layer_lo;         ///< [layer + 1] global slot prefix sum when non-uniform (empty = uniform)
+    std::vector<uint8_t> layer_card;   ///< [global_slot] card holding that global slot (non-uniform mode)
+    std::vector<int32_t> layer_local;  ///< [global_slot] card-local slot index (non-uniform mode)
+    std::vector<int> card_total;       ///< [card] total slots held on card c across all layers (non-uniform mode)
+    bool on() const { return !card.empty() || !layer_lo.empty(); }
+    bool non_uniform() const { return !layer_lo.empty(); }
+    int total() const {
+        if (!non_uniform()) return (int) card.size();
+        const int nl = (int) layer_lo.size() - 1;
+        return nl > 0 ? layer_lo.back() / nl : 0;
+    }
+    int min_layer_slots() const {
+        if (!non_uniform()) return (int) card.size();
+        int m = layer_lo.back();
+        for (size_t l = 0; l + 1 < layer_lo.size(); ++l) m = std::min(m, layer_lo[l + 1] - layer_lo[l]);
+        return m;
+    }
+    int layer_slots(int layer) const {
+        return non_uniform() ? (layer_lo[(size_t) layer + 1] - layer_lo[(size_t) layer]) : (int) card.size();
+    }
+    int global_lo(int layer) const {
+        return non_uniform() ? layer_lo[(size_t) layer] : layer * (int) card.size();
+    }
+    int total_slots(int n_layers) const {
+        return non_uniform() ? layer_lo.back() : (int) card.size() * n_layers;
+    }
+    int card_of(int layer, int n) const {
+        return non_uniform() ? (int) layer_card[(size_t) (layer_lo[(size_t) layer] + n)] : (int) card[(size_t) n];
+    }
+    int32_t local(int layer, int n) const {
+        return non_uniform() ? layer_local[(size_t) (layer_lo[(size_t) layer] + n)]
+                             : (int32_t) ((int64_t) layer * per[card[(size_t) n]] + at[(size_t) n]);
+    }
 };
 
 /// What each card holds of every layer when the block deal gave card c `homes` slots in each layer of its block
@@ -540,6 +572,104 @@ inline PeerSplit split_trim(const PeerSplit& s, int homes) {
         ++t.per[s.card[(size_t) n]];
     }
     return t;
+}
+
+/// Distributes `total` integer slots across `n` layers in proportion to `weights` (positive; uniform when empty),
+/// clamped to [lo, hi] per layer and summing to `total` whenever feasible.
+inline std::vector<int> distribute_slots(int total, int n, const std::vector<float>& weights, int lo, int hi) {
+    std::vector<int> out((size_t) std::max(n, 0), 0);
+    if (n <= 0 || total <= 0) return out;
+    double sum = 0.0;
+    for (int l = 0; l < n; ++l) {
+        const double w = (l < (int) weights.size() && weights[(size_t) l] > 0.0f) ? (double) weights[(size_t) l] : 1.0;
+        sum += w;
+    }
+    std::vector<double> exact((size_t) n, 0.0);
+    int have = 0;
+    for (int l = 0; l < n; ++l) {
+        const double w = (l < (int) weights.size() && weights[(size_t) l] > 0.0f) ? (double) weights[(size_t) l] : 1.0;
+        exact[(size_t) l] = (double) total * w / sum;
+        out[(size_t) l] = std::clamp((int) exact[(size_t) l], lo, hi);
+        have += out[(size_t) l];
+    }
+    while (have != total) {
+        const bool up = have < total;
+        int pick = -1;
+        double gap = 0.0;
+        for (int l = 0; l < n; ++l) {
+            if (up ? out[(size_t) l] >= hi : out[(size_t) l] <= lo) continue;
+            const double g = up ? exact[(size_t) l] - (double) out[(size_t) l] : (double) out[(size_t) l] - exact[(size_t) l];
+            if (pick < 0 || g > gap) { pick = l; gap = g; }
+        }
+        if (pick < 0) break;
+        out[(size_t) pick] += up ? 1 : -1;
+        have += up ? 1 : -1;
+    }
+    return out;
+}
+
+/// Non-uniform per-layer PeerSplit: packs each card c's exact total slot budget `card_totals[c]` across `n_layers`
+/// in proportion to `layer_weights` (uniform if empty) and interleaves each layer's peer ranks across cards by
+/// smooth weighted round robin (`card_bw`), never exceeding `max_per_layer` total peer slots in any layer.
+inline PeerSplit split_homes_non_uniform(const std::vector<int>& card_totals, int n_layers, int max_per_layer,
+                                         const std::vector<float>& layer_weights, const std::vector<double>& card_bw) {
+    PeerSplit s;
+    const size_t nc = card_totals.size();
+    if (nc == 0 || n_layers <= 0 || max_per_layer <= 0) return s;
+    std::vector<std::vector<int>> per_cl(nc);
+    for (size_t c = 0; c < nc; ++c) {
+        if (card_totals[c] < n_layers) return s;   // every card needs at least 1 slot per layer
+        per_cl[c] = distribute_slots(card_totals[c], n_layers, layer_weights, 1, max_per_layer);
+    }
+    // Enforce sum_c per_cl[c][l] <= max_per_layer by shifting overflow from full layers to spare layers on the same card.
+    std::vector<int> layer_sum((size_t) n_layers, 0);
+    for (int l = 0; l < n_layers; ++l)
+        for (size_t c = 0; c < nc; ++c) layer_sum[(size_t) l] += per_cl[c][(size_t) l];
+    for (int l = 0; l < n_layers; ++l) {
+        while (layer_sum[(size_t) l] > max_per_layer) {
+            size_t bc = 0;
+            for (size_t c = 1; c < nc; ++c)
+                if (per_cl[c][(size_t) l] > per_cl[bc][(size_t) l]) bc = c;
+            if (per_cl[bc][(size_t) l] <= 1) break;
+            int dst = -1;
+            for (int l2 = 0; l2 < n_layers; ++l2)
+                if (layer_sum[(size_t) l2] < max_per_layer && (dst < 0 || layer_sum[(size_t) l2] < layer_sum[(size_t) dst]))
+                    dst = l2;
+            if (dst < 0) {
+                --per_cl[bc][(size_t) l];
+                --layer_sum[(size_t) l];
+            } else {
+                --per_cl[bc][(size_t) l];
+                --layer_sum[(size_t) l];
+                ++per_cl[bc][(size_t) dst];
+                ++layer_sum[(size_t) dst];
+            }
+        }
+    }
+    s.layer_lo.assign((size_t) n_layers + 1, 0);
+    for (int l = 0; l < n_layers; ++l) s.layer_lo[(size_t) l + 1] = s.layer_lo[(size_t) l] + layer_sum[(size_t) l];
+    const int tot = s.layer_lo.back();
+    s.layer_card.reserve((size_t) tot);
+    s.layer_local.reserve((size_t) tot);
+    std::vector<int32_t> cursor(nc, 0);
+    std::vector<int> per_l(nc, 0);
+    for (int l = 0; l < n_layers; ++l) {
+        for (size_t c = 0; c < nc; ++c) per_l[c] = per_cl[c][(size_t) l];
+        const PeerSplit ls = split_homes(per_l, card_bw);
+        for (int r = 0; r < ls.total(); ++r) {
+            const uint8_t c = ls.card[(size_t) r];
+            s.layer_card.push_back(c);
+            s.layer_local.push_back(cursor[c] + ls.at[(size_t) r]);
+        }
+        for (size_t c = 0; c < nc; ++c) cursor[c] += per_l[c];
+    }
+    s.card_total.assign(nc, 0);
+    s.per.assign(nc, 0);
+    for (size_t c = 0; c < nc; ++c) {
+        s.card_total[c] = (int) cursor[c];
+        s.per[c] = std::max(1, (int) cursor[c] / n_layers);
+    }
+    return s;
 }
 
 /// Exact uniform peer homes per layer when each peer slot is sized to its assigned expert's 256-byte-aligned blob
