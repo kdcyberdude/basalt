@@ -382,8 +382,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     // Capture the entire 7-kernel peer chain into a reusable CUDA Graph per (n_tok, eff_groups, layout) using
     // doorbell_wait(go_map_, go_map_ + 1) so each peer layer costs 1 cudaGraphLaunch instead of 7 API calls.
     const bool use_tile = tile_layer(L);
+    const int64_t policy_groups = core::policy::peer_groups((int) n_tok, group_share_);
     const int64_t eff_groups = use_tile ? 0
-        : std::min(cap, std::max<int64_t>(1, std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_))));
+        : std::min(cap, std::max<int64_t>(1, grid_groups < 0 ? -grid_groups : std::max(grid_groups, policy_groups)));
     const bool p2p_out = p2p_rows_ != nullptr;
     const bool p2p_sig = p2p_out && p2p_join_ != nullptr;
     const ArmGraphKey gkey{n_tok, k, eff_groups, L.gu_type, L.up_type, L.d_type, L.swiglu_limit,

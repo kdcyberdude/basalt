@@ -832,9 +832,20 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         left = split.copies;
         observe = split.observe;
     } else {
-        left = core::policy::adaptive_bus_count(np, nf, share);
-        // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
-        if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+        const bool at_floor = share <= core::policy::kBusShareMin + 1e-4f &&
+                              bus_obs_[regime].load(std::memory_order_relaxed) >= core::policy::kBusShareFastObs;
+        if (at_floor && np > 0) {
+            // Once PCIe has repeatedly lost to the CPU pool and pinned bus_share_ to its floor, avoid forcing
+            // critical-path cold scratch fetches on every m >= 2 layer (which contend for the same DDR5 memory
+            // controller and turn fast CPU layers into PCIe stalls). Probe 1 miss every 32 layers so the controller
+            // still recovers if a heavier workload shifts the balance back toward PCIe.
+            const bool probe = (np + nf >= 2) && ((bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0);
+            left = probe ? 1 : 0;
+        } else {
+            left = core::policy::adaptive_bus_count(np, nf, share);
+            // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
+            if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+        }
     }
     // Under PeerSplit with multiple peers, stripe PCIe-fetched misses across all fast-link peers (>= 70% of main link
     // speed, e.g. x16 GPUs G1..G5, skipping x8 G6) in parallel so all x16 PCIe links pull misses concurrently instead

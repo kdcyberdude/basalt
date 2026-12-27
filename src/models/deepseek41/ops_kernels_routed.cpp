@@ -45,7 +45,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        const int64_t pgroups = core::policy::peer_groups(T);
+        const int64_t pgroups = split_peers
+            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 20)
+            : core::policy::peer_groups(T);
         if (split_peers) {
             for (int c = 0; c < n_peers; ++c) {
                 core::PeerExperts* p = tier_->peers()[(size_t) c].get();
