@@ -139,6 +139,8 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
     m.count[0] = groups;
     m.count[1] = rows;
     m.count[2] = 0;
+    m.count[3] = 0;
+    m.count[4] = 0;
     experts_ += groups;
     entries_ += rows;
     return ok;
@@ -376,25 +378,71 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         loaded_.push_back(L);
     }
     // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
-    // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
-    basalt::kernels::wait_word(go_map_, ++go_seq_, s);
-    if (tile_layer(L)) {
-        basalt::kernels::PdlScope peer_plain(false);
-        basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, dm.base_words, s);
-        tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
+    // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts.
+    // Capture the entire 7-kernel peer chain into a reusable CUDA Graph per (n_tok, eff_groups, layout) using
+    // doorbell_wait(go_map_, go_map_ + 1) so each peer layer costs 1 cudaGraphLaunch instead of 7 API calls.
+    const bool use_tile = tile_layer(L);
+    const int64_t eff_groups = use_tile ? 0
+        : std::min(cap, std::max<int64_t>(1, std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_))));
+    const bool p2p_out = p2p_rows_ != nullptr;
+    const bool p2p_sig = p2p_out && p2p_join_ != nullptr;
+    const ArmGraphKey gkey{n_tok, k, eff_groups, L.gu_type, L.up_type, L.d_type, L.swiglu_limit,
+                           L.gate_softcap, L.up_softcap, L.relu2_cap, L.gelu, p2p_out, p2p_sig, use_tile, x_host_};
+    auto emit_body = [&](bool for_graph) {
+        if (for_graph) {
+            basalt::kernels::doorbell_wait(go_map_, go_map_ + 1, s);
+        } else {
+            basalt::kernels::wait_word(go_map_, go_seq_, s);
+        }
+        if (use_tile) {
+            basalt::kernels::PdlScope peer_plain(false);
+            basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, dm.base_words, s);
+            tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
+        } else {
+            const int tok_mask_off = (int) ((const uint32_t*) (dm.count + 3) - (const uint32_t*) d_meta_);
+            basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s,
+                                                     lead_fm_, tok_mask_off);
+            const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+            basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
+                                                   d_out_, s, eff_groups);
+            basalt::kernels::native_grouped_set_dependents(dep_prev);
+        }
+        basalt::kernels::scatter_rows_f32(d_out_, p2p_out ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
+                                          dm.count + 1);
+        if (p2p_sig) {
+            basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+        }
+    };
+    cudaGraphExec_t exec = nullptr;
+    for (const auto& kv : arm_graphs_) {
+        if (kv.first == gkey) { exec = kv.second; break; }
+    }
+    if (!exec && arm_graphs_.size() < 64) {
+        cudaGraph_t g = nullptr;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            emit_body(/*for_graph=*/true);
+            const cudaError_t ce = cudaStreamEndCapture(s, &g);
+            const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
+            if (g) cudaGraphDestroy(g);
+            if (ci == cudaSuccess && exec != nullptr) {
+                arm_graphs_.emplace_back(gkey, exec);
+            } else {
+                (void) cudaGetLastError();
+                exec = nullptr;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    ++go_seq_;
+    if (exec != nullptr) {
+        *(volatile uint32_t*) (go_ + 1) = go_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        if (!ck(cudaGraphLaunch(exec, s), "peer arm graph launch", err)) return false;
     } else {
-        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
-        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
-        const int64_t eff_groups = std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_));
-        basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
-                                               d_out_, s, std::min(cap, std::max<int64_t>(1, eff_groups)));
-        basalt::kernels::native_grouped_set_dependents(dep_prev);
+        emit_body(/*for_graph=*/false);
     }
-    basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
-                                      dm.count + 1);
-    if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
-        basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
-    }
+    (void) cudaStreamQuery(s);
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
@@ -408,6 +456,20 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
     const int64_t cap = armed_tok_ * armed_k_;
     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
     if (ok && scratch_used_ > 0) ok = plan_fetched(ids, cap, kind, err);
+    if (ok) {
+        const Meta hm(h_meta_, cap);
+        uint64_t tok_mask = 0ull;
+        if (kind && (groups > 0 || fetched_rows_ > 0)) {
+            if (armed_tok_ > 64) {
+                tok_mask = ~0ull;
+            } else {
+                for (int64_t i = 0; i < cap; ++i)
+                    if (kind[i] == 2 || kind[i] == 3) tok_mask |= (1ull << (i / armed_k_));
+            }
+        }
+        hm.count[3] = (int32_t) (tok_mask & 0xffffffffull);
+        hm.count[4] = (int32_t) (tok_mask >> 32);
+    }
     if (ok && p2p_join_ != nullptr && signal_val != 0u) {
         const Meta hm(h_meta_, cap);
         if (fetched_rows_ > 0) {
@@ -576,6 +638,8 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
     m.count[0] = groups;
     m.count[1] = rows;
     m.count[2] = 0;
+    m.count[3] = 0;
+    m.count[4] = 0;
     experts_ += groups;
     entries_ += rows;
     fetched_groups_ = groups;

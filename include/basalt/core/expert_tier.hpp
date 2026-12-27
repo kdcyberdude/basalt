@@ -211,6 +211,7 @@ public:
         int experts[kMaxK] = {};
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
+        int8_t fetch_card[kMaxK] = {};     ///< peer card index that fetched `peer[i]` (-1 when not peer-fetched)
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
     };
@@ -451,6 +452,7 @@ public:
     int home_card(int layer, int e) const;
     /// The split of every layer's second-card homes over the cards (empty without one: blocks of layers).
     const core::policy::PeerSplit& peer_split() const { return split_; }
+    bool has_peer_moves() const { return !peer_moves_.empty(); }
     /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
@@ -820,7 +822,8 @@ private:
     std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
-    core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
+    core::PeerExperts* fetch_peer_ = nullptr; ///< legacy single-peer pointer (non-split)
+    std::vector<core::PeerExperts*> fetch_peers_; ///< peers that started fetch copies in the last active fetch
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)

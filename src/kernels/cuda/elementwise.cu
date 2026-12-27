@@ -240,6 +240,22 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     check_launch("wait_word");
 }
 
+__global__ void wait_words_mask_kernel(const uint32_t* words, uint32_t mask, uint32_t value) {
+    uint32_t m = mask;
+    while (m != 0u) {
+        const int bit = __ffs((int) m) - 1;
+        while (doorbell_load_relaxed(words + bit) != value) spin_pause();
+        m &= (m - 1u);
+    }
+    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+}
+
+void wait_words_mask(const uint32_t* words, uint32_t mask, uint32_t value, void* stream) {
+    if (mask == 0u) return;
+    wait_words_mask_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(words, mask, value);
+    check_launch("wait_words_mask");
+}
+
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
     if (abort != nullptr) host_wait([&] { return *flag >= value; }, abort, 1u);
     else while (*flag < value) spin_pause();

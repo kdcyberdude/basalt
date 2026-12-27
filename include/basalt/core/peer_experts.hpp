@@ -302,6 +302,22 @@ private:
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
+    struct ArmGraphKey {
+        int64_t n_tok = 0, k = 0, eff_groups = 0;
+        int gu_type = 0, up_type = 0, d_type = 0;
+        float swiglu_limit = 0.0f, gate_softcap = 0.0f, up_softcap = 0.0f, relu2_cap = 0.0f;
+        bool gelu = false, p2p_out = false, p2p_sig = false, tile = false;
+        const float* x_host = nullptr;
+        bool operator==(const ArmGraphKey& o) const {
+            return n_tok == o.n_tok && k == o.k && eff_groups == o.eff_groups &&
+                   gu_type == o.gu_type && up_type == o.up_type && d_type == o.d_type &&
+                   swiglu_limit == o.swiglu_limit && gate_softcap == o.gate_softcap &&
+                   up_softcap == o.up_softcap && relu2_cap == o.relu2_cap &&
+                   gelu == o.gelu && p2p_out == o.p2p_out && p2p_sig == o.p2p_sig &&
+                   tile == o.tile && x_host == o.x_host;
+        }
+    };
+    std::vector<std::pair<ArmGraphKey, cudaGraphExec_t>> arm_graphs_;
     bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path

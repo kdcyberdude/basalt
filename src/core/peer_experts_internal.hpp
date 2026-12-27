@@ -31,14 +31,15 @@ struct Meta {
     int32_t *gu_idx, *d_idx;
     int base_words, full_words;
 
-    // The base has two words per pointer, four index arrays, one terminal start, and three counts (groups, entries, signal).
-    static constexpr int words(int64_t cap) { return (int) (6 * cap + 4); }
+    // The base has two words per pointer, four index arrays, one terminal start, and five counts
+    // (groups, entries, signal, active-token mask lo/hi).
+    static constexpr int words(int64_t cap) { return (int) (6 * cap + 6); }
     static constexpr int stq_words(int64_t cap) { return words(cap) + (int) (4 * cap); }
 
     Meta(void* block, int64_t cap)
         : ptr(static_cast<unsigned long long*>(block)),
           start(reinterpret_cast<int32_t*>(ptr + cap)), dst(start + cap + 1), tok(dst + cap),
-          count(tok + cap), out_row(count + 3),  // group count, entry count, optional P2P signal, then compact -> dst row
+          count(tok + cap), out_row(count + 5),  // groups, entries, optional P2P signal, tok_mask lo/hi, then compact -> dst row
           vec_off(reinterpret_cast<uint32_t*>(out_row + cap)), dn_off(vec_off + cap),
           gu_idx(reinterpret_cast<int32_t*>(dn_off + cap)), d_idx(gu_idx + cap),
           base_words(words(cap)), full_words(stq_words(cap)) {}

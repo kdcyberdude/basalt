@@ -69,11 +69,14 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     q8_1_store_by<LEAD>(x[i], y, i);
 }
 
-// quantize_q8_1_kernel whose blocks past `qblocks` copy `n_words` words from src to dst instead
+// quantize_q8_1_kernel whose blocks past `qblocks` copy `n_words` words from src to dst instead.
+// When `tok_mask_off >= 0`, `src[tok_mask_off..tok_mask_off+1]` holds a 64-bit active-token mask: idle peers
+// (mask == 0) and inactive tokens skip reading `x` over PCIe and skip quantization completely (bitwise identical for
+// every active token).
 template<bool LEAD = false>
 __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n,
-                                          unsigned qblocks, const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
-                                          int n_words) {
+                                          long long n_cols, unsigned qblocks, const uint32_t* __restrict__ src,
+                                          uint32_t* __restrict__ dst, int n_words, int tok_mask_off) {
     if (blockIdx.x >= qblocks) {
         const int w = (int) (blockIdx.x - qblocks) * blockDim.x + threadIdx.x;
         if (w < n_words) dst[w] = src[w];
@@ -81,6 +84,12 @@ __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_
     }
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (tok_mask_off >= 0) {
+        const uint64_t mask = (uint64_t) src[tok_mask_off] | ((uint64_t) src[tok_mask_off + 1] << 32);
+        if (mask == 0ull) return;
+        const long long t = i / n_cols;
+        if (t < 64 && ((mask >> t) & 1ull) == 0ull) return;
+    }
     q8_1_store_by<LEAD>(x[i], y, i);
 }
 

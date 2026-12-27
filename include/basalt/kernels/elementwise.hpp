@@ -93,6 +93,9 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
 /// Holds the stream until *word (mapped host memory or peer-signaled device memory) equals `value`, with
 /// system-scope acquire ordering so writes issued before the word are visible to work queued after it.
 void wait_word(const uint32_t* word, uint32_t value, void* stream);
+/// Holds the stream until every `words[bit]` for each set bit in `mask` equals `value`, with system-scope acquire
+/// ordering. Replaces N sequential `wait_word` launches with a single launch when joining multiple peer GPUs.
+void wait_words_mask(const uint32_t* words, uint32_t mask, uint32_t value, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 /// `abort` (wait_abort_device_word()): the wait gives up through that word (host_wait.cuh), for a caller that reads

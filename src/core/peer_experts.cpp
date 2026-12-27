@@ -53,6 +53,9 @@ void PeerExperts::close() {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
+        for (auto& kv : arm_graphs_)
+            if (kv.second) cudaGraphExecDestroy(kv.second);
+        arm_graphs_.clear();
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);

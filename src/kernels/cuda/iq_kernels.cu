@@ -203,16 +203,18 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 }
 
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream, bool lead_fm) {
+                             int n_words, void* stream, bool lead_fm, int tok_mask_word_off) {
     const long long n = (long long) n_rows * n_cols;
     const unsigned qblocks = (unsigned) ((n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (qblocks + cblocks == 0) return;
     if (lead_fm)
         quantize_q8_1_copy_kernel<true><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
-            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+            x, (block_q8_1*) y, n, (long long) n_cols, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words,
+            tok_mask_word_off);
     else
         quantize_q8_1_copy_kernel<false><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
-            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+            x, (block_q8_1*) y, n, (long long) n_cols, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words,
+            tok_mask_word_off);
     check("quantize_q8_1_rows_copy");
 }
 
