@@ -586,16 +586,20 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
-    // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
+    // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (superseding GroupPolicy
+    // splitting), while SpecPolicy still compares whole-round throughput of DraftCost drafting (arm 0) against plain
+    // 1-row/slot rounds that skip draft_batch completely (arm 1), so high-concurrency MoE batches can drop the drafter
+    // pass altogether whenever drafting does not beat plain decode.
     const bool bandits = measured && !dcost_on;
-    const bool spec = !bandits || slot_session(act[0]).full_draft_windows(n_act) || spolicy.draft(n_act);
+    const bool spec_bandit = measured && !any_reading && !slot_session(act[0]).full_draft_windows(n_act);
+    const bool spec = !spec_bandit || spolicy.draft(n_act);
+    const bool dcost_round = dcost_on && spec;
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_round);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
@@ -670,7 +674,8 @@ bool Runtime::batch_round() {
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+        basalt::log::info("basalt batch", "draft cost: %s; spec arms:%s", dcost.describe().c_str(),
+                          spolicy.describe().c_str());
     int round_tokens = 0, round_fin = 0;
     const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
@@ -795,7 +800,7 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (spec_bandit) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

@@ -483,7 +483,13 @@ public:
         };
         int take = room;
         if (!ok_) {
-            if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            // Stratified calibration across low-to-moderate widths [n .. n + max(2n, 16)] instead of burning
+            // 3/4 of calibration rounds at max width (`room`), which stalls high-concurrency MoE batches and
+            // poorly conditions [1, R, U(R)]. Order {0, 2, 3, 1} puts take=0 on round 1 (SpecPolicy warmup)
+            // and productive drafting on rounds 2..4.
+            static constexpr int kFracNum[4] = {0, 2, 3, 1};
+            const int span = std::min(room, std::max(n * 2, 16));
+            take = room > 0 ? std::min(room, (span * kFracNum[(rounds_ - 1) & 3] + 2) / 4) : 0;
             if (trim_rows && !exec_ok(n + take)) {
                 int best_c = 0, best_d = (std::numeric_limits<int>::max)();
                 for (int cand = 0; cand <= room; ++cand) {
@@ -548,7 +554,7 @@ private:
         for (int i = 0; i < 3; ++i) p_[i] = p[i];
         ok_ = true;
     }
-    static constexpr int64_t kMinWindows = 24;
+    static constexpr int64_t kMinWindows = 16;
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
