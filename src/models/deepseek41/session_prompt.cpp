@@ -38,7 +38,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens >= kLendTierTokens) {
+            if (!kept && plan_tokens > prefillp::kShortPrompt) {
                 const uint64_t kv_need = m_.context() > 0
                     ? (m_.context_bytes() * (uint64_t) std::min<int64_t>(r.pos + r.n_tokens, m_.context())) /
                           (uint64_t) m_.context()
@@ -378,7 +378,12 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    uint64_t need = prefillp::chunk_bytes(d, c, tokens);
+    // Medium chunks past kShortPrompt (2K..8K) also use routed_ahead() when peers exist (wants_ahead): lend
+    // ahead_bytes() upfront so they get cross-layer pre-staging + P2P ring-reduce instead of serial routed().
+    if (tokens > prefillp::kShortPrompt && (int64_t) std::min(c, tokens) * d.n_used < prefillp::kAheadPairs)
+        need += prefillp::ahead_bytes(d);
+    return need + prefillp::kMargin + (256ull << 20);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
