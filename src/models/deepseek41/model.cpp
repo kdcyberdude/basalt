@@ -20,6 +20,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -982,6 +983,12 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
         const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
         d->attach_vhead_proxy(allow_owned);
+    }
+    // Pre-reserve the wide sampler's ~21 MiB scratch on the head card while post-load VRAM headroom is plentiful so
+    // a first stochastic request arriving right after a near-full-context prompt cannot OOM.
+    if (head_card() >= 0 && head_card() < cards()) {
+        core::OnDevice here(card_device(head_card()));
+        (void) kernels::sampler_wide_reserve((int) pack_.geo.n_vocab, nullptr);
     }
     return {};
 }
