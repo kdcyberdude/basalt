@@ -41,6 +41,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
+    if (xq_ev_) cudaEventDestroy(xq_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
     for (void* p : dev_) cudaFree(p);
@@ -138,6 +139,7 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&xq_ev_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ring_free_, cudaEventDisableTiming) == cudaSuccess;
     file_ready_ = std::vector<core::FileReads::ReadState>((size_t) g_.n_expert);

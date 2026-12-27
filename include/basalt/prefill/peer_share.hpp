@@ -119,7 +119,8 @@ public:
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row), or in
     /// `reduce->acc_dst` when peer reduction activates. False only on a bad argument.
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
-             std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr);
+             std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr,
+             const void* xq_main = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);

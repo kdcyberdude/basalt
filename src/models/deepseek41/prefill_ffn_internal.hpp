@@ -172,13 +172,16 @@ private:
     StqPeerPrefill* stq_peer_for(int tl) const;
     const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
+    int share_count() const;
+    prefill::PeerShare* share_at(int card) const;
 
     bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }
     prefill::PeerShare::Layer share_layer(int il) const;
-    bool start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
+    bool start_peer(int il, int card, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h, const float*& peer_acc,
-                    void* stream, std::string& err, void* input_ready_event = nullptr);
-    std::vector<int> peer_order(int tl) const;
+                    void* stream, std::string& err, void* input_ready_event = nullptr, bool allow_reduce = true,
+                    const void* xq_main = nullptr);
+    std::vector<int> peer_order(int tl, int card) const;
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0, bool use_lead = false) const;
@@ -244,14 +247,14 @@ private:
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
-    cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr, x_f16_ev_ = nullptr;
+    cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr, x_f16_ev_ = nullptr, xq_ev_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
     bool ids_x_f16_ready_ = false;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
-    std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
+    std::vector<std::vector<int8_t>> on_peer_;      // [layer][expert] -1 = main card, c >= 0 = peer card c in a long chunk
     static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
     static constexpr int kAheadDesc = 24;
     int64_t issued_ = 0, consumed_ = 0;

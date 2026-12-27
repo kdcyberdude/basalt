@@ -278,7 +278,8 @@ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
 }
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
-                    void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event) {
+                    void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event,
+                    const void* xq_main) {
     Impl& m = *m_;
     const Dims& d = m.d;
     int prepared = m.prepared;
@@ -426,17 +427,21 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             else
                 take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));
         }
-        // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
-        const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
-        const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
-        uint8_t* const act_dst = (uint8_t*) (m.p2p_m2p ? m.d_act : m.hxq);
-        const cudaMemcpyKind act_kind = m.p2p_m2p ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
-        for (int64_t r0 = 0; r0 < n_tokens; r0 += kQuantRows) {
-            const int64_t nr = std::min<int64_t>(kQuantRows, n_tokens - r0);
-            mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr, m.s_main);
-            take(cudaGetLastError());
-            take(cudaMemcpy2DAsync(act_dst + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
-                                   (size_t) nr * bb, kb, act_kind, m.s_main));
+        if (xq_main != nullptr && m.p2p_m2p) {
+            take(cudaMemcpyPeerAsync(m.d_act, m.peer, xq_main, m.main, act_copy, m.s_main));
+        } else {
+            // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
+            const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
+            const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
+            uint8_t* const act_dst = (uint8_t*) (m.p2p_m2p ? m.d_act : m.hxq);
+            const cudaMemcpyKind act_kind = m.p2p_m2p ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+            for (int64_t r0 = 0; r0 < n_tokens; r0 += kQuantRows) {
+                const int64_t nr = std::min<int64_t>(kQuantRows, n_tokens - r0);
+                mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr, m.s_main);
+                take(cudaGetLastError());
+                take(cudaMemcpy2DAsync(act_dst + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
+                                       (size_t) nr * bb, kb, act_kind, m.s_main));
+            }
         }
         take(cudaEventRecord(m.ev_xq, m.s_main));
         const cudaError_t q = cudaStreamQuery(m.s_main);

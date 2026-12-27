@@ -455,6 +455,9 @@ public:
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
     }
+    /// Every second card's prompt share and measured PCIe/SM rates (indexed by peer card 0..peers().size()-1).
+    const std::vector<std::unique_ptr<prefill::PeerShare>>& shares() const { return shares_; }
+    const std::vector<prefill::ShareRates>& card_share_rates() const { return card_rates_; }
     /// VRAM to keep free on the zero-based peer in peers().
     uint64_t peer_reserve_bytes(size_t peer) const { return (uint64_t) s_.peer_reserve_for(peer) << 20; }
     /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
@@ -895,6 +898,7 @@ private:
     }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    std::vector<prefill::ShareRates> card_rates_; ///< [card] measured rates against main card
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split

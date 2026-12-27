@@ -27,6 +27,19 @@ prefill::PeerShare* PrefillFfnImpl::active_share(int tl) const {
     return split_share_;
 }
 
+int PrefillFfnImpl::share_count() const {
+    if (tier_ && !tier_->shares().empty()) return (int) tier_->shares().size();
+    return split_share_ ? 1 : 0;
+}
+
+prefill::PeerShare* PrefillFfnImpl::share_at(int card) const {
+    if (tier_ && !tier_->shares().empty()) {
+        if (card >= 0 && (size_t) card < tier_->shares().size()) return tier_->shares()[(size_t) card].get();
+        return nullptr;
+    }
+    return card == 0 ? split_share_ : nullptr;
+}
+
 // A layer's formats and its clamped SwiGLU, for the second card.
 prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -57,15 +70,16 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
     return sl;
 }
 
-// Starts the second card on `peer` experts of layer `il` (its homes and the RAM ones it takes), rows by `by`; its rows
+// Starts peer card `card` on `peer` experts of layer `il` (its homes and the RAM ones it takes), rows by `by`; its rows
 // fill the layer's rows from `at` on (or reduce into `rows_ + at * n_embd`, setting `peer_acc`). Returns end in `end`.
-bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
-                                const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h,
-                                const float*& peer_acc, void* stream, std::string& err, void* input_ready_event) {
+bool PrefillFfnImpl::start_peer(int il, int card, int T, const float* x, const float* w,
+                                const std::vector<std::vector<int32_t>>& by, const std::vector<int>& peer, int64_t at,
+                                int64_t& end, int32_t* map_h, const float*& peer_acc, void* stream, std::string& err,
+                                void* input_ready_event, bool allow_reduce, const void* xq_main) {
     peer_acc = nullptr;
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
-    prefill::PeerShare* sh = active_share(tl);
+    prefill::PeerShare* sh = share_at(card);
     if (!sh) {
         err = "deepseek41: missing peer share";
         return false;
@@ -76,14 +90,15 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     for (size_t i = 0; i < peer.size(); ++i) {
         const int e = peer[i];
         const core::ExpertTier::Source src = tier_->locate(tl, e);
+        const bool is_on_this_peer = src.peer != nullptr && tier_->home_card(tl, e) == card;
         for (int32_t p : by[(size_t) e]) {
             tok[i].push_back(p / K);
             pair_idx[i].push_back(p);
             map_h[(size_t) p] = (int32_t) end++;
         }
         prefill::PeerShare::Expert x1;
-        x1.blob = src.peer ? src.peer : src.pinned;
-        x1.on_peer = src.peer != nullptr;
+        x1.blob = is_on_this_peer ? src.peer : src.pinned;
+        x1.on_peer = is_on_this_peer;
         x1.tok = tok[i].data();
         x1.pair = pair_idx[i].data();
         x1.n = (int) tok[i].size();
@@ -94,26 +109,29 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     red.w_main = w;
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
-    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr, input_ready_event)) return false;
+    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, (allow_reduce && w) ? &red : nullptr, input_ready_event,
+                 xq_main))
+        return false;
     if (red.active) {
         peer_acc = dst;
+        end = at + (int64_t) T;
         for (size_t i = 0; i < peer.size(); ++i)
             for (int32_t p : by[(size_t) peer[i]]) map_h[(size_t) p] = -1;
     }
     return true;
 }
 
-// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead`: up to `stage_capacity()` RAM
-// experts lead so `prepare_peer` hides their host-to-device transfer during pre-route attention, and the remaining RAM
-// experts interleave evenly among zero-copy peer-resident experts so staging overlaps compute without stalling `s_prod`.
-std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
+// Orders layer `tl`'s peer experts for card `card` identically for `prepare_peer` and `routed_ahead`: up to
+// `stage_capacity()` RAM experts lead so `prepare_peer` hides their host-to-device transfer during pre-route attention,
+// and the remaining RAM experts interleave evenly among zero-copy peer-resident experts so staging overlaps compute.
+std::vector<int> PrefillFfnImpl::peer_order(int tl, int card) const {
     std::vector<int> ram, home;
     for (int e = g_.n_expert - 1; e >= 0; --e) {
-        if (!on_peer_[(size_t) tl][(size_t) e]) continue;
-        if (tier_->locate(tl, e).peer) home.push_back(e);
+        if (on_peer_[(size_t) tl][(size_t) e] != (int8_t) card) continue;
+        if (tier_->locate(tl, e).peer && tier_->home_card(tl, e) == card) home.push_back(e);
         else ram.push_back(e);
     }
-    const prefill::PeerShare* sh = active_share(tl);
+    const prefill::PeerShare* sh = share_at(card);
     const size_t pre_stage = sh && sh->stage_capacity() > 0 ? (size_t) sh->stage_capacity() : 12u;
     std::vector<int> out;
     out.reserve(ram.size() + home.size());
@@ -128,7 +146,6 @@ std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
     } else {
         size_t ri = 0, hi = 0;
         while (ri < rem_ram || hi < nh) {
-            // Emit whichever list is further behind its proportional share.
             if (hi == nh || (ri < rem_ram && (ri + 1) * nh <= (hi + 1) * rem_ram)) out.push_back(ram[lead + ri++]);
             else out.push_back(home[hi++]);
         }
@@ -136,22 +153,29 @@ std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
     return out;
 }
 
-// The second card's experts of layer `il` in a long chunk start their staging before its routing.
+// Every active peer card's experts of layer `il` in a long chunk start their staging before its routing.
 void PrefillFfnImpl::prepare_peer(int il) {
     const int tl = il - tier_lo_;   // the tier's and this card's own layer index
-    prefill::PeerShare* sh = active_share(tl);
-    if (!sh) return;
-    const std::vector<int> order = peer_order(tl);
-    std::vector<prefill::PeerShare::Expert> ex;
-    ex.reserve(order.size());
-    for (int e : order) {
-        const core::ExpertTier::Source src = tier_->locate(tl, e);
-        prefill::PeerShare::Expert x1;
-        x1.blob = src.peer ? src.peer : src.pinned;
-        x1.on_peer = src.peer != nullptr;
-        ex.push_back(x1);
+    const int nc = share_count();
+    if (nc <= 0) return;
+    const prefill::PeerShare::Layer sl = share_layer(il);
+    for (int c = 0; c < nc; ++c) {
+        prefill::PeerShare* sh = share_at(c);
+        if (!sh) continue;
+        const std::vector<int> order = peer_order(tl, c);
+        if (order.empty()) continue;
+        std::vector<prefill::PeerShare::Expert> ex;
+        ex.reserve(order.size());
+        for (int e : order) {
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            const bool is_on_this_peer = src.peer != nullptr && tier_->home_card(tl, e) == c;
+            prefill::PeerShare::Expert x1;
+            x1.blob = is_on_this_peer ? src.peer : src.pinned;
+            x1.on_peer = is_on_this_peer;
+            ex.push_back(x1);
+        }
+        sh->prepare(sl, ex);
     }
-    if (!ex.empty()) sh->prepare(share_layer(il), ex);
 }
 
 // Of the RAM experts `ram` (highest ids first, `rows` each), how many the second card takes beside its own experts. In a
@@ -324,10 +348,12 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
     if (!peer.empty()) {
-        if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event)) return false;
+        const int card = (tier_ && !tier_->shares().empty()) ? tier_->peer_card_index(tl) : 0;
+        if (!start_peer(il, card, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event))
+            return false;
         s.peer = true;
         s.layer = tl;
-        s.peer_share = active_share(tl);
+        s.peer_share = share_at(card);
         s.peer_stream = stream;
     }
     s.cpu_at = at;
@@ -378,33 +404,145 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     return true;
 }
 
-// Which experts of each layer the second card computes in a long chunk: its own, and the RAM ones it reads over its
-// own link where that prices lower, at the layer's tokens with every expert taking an even share of the rows (the
-// groups are staged before the routing is known). The card's layers, in its order: l is the tier's index too.
+// Which experts of each layer each peer card computes in a long chunk: peer-resident experts stay on their home card
+// (zero PCIe copy), and pinned RAM experts are distributed across main GPU + all available peer GPUs to minimize layer
+// makespan across PCIe H2D, P2P return, and MMQ compute.
 void PrefillFfnImpl::plan_peer() {
     const int nl = run_layers_, K = g_.n_used, NE = g_.n_expert;
-    on_peer_.assign((size_t) nl, std::vector<uint8_t>((size_t) NE, 0));
+    on_peer_.assign((size_t) nl, std::vector<int8_t>((size_t) NE, -1));
     if (!has_share()) return;
+    const int nc = share_count();
+    const bool multi = tier_ && (int) tier_->shares().size() > 1 && tier_->card_share_rates().size() == tier_->shares().size();
     for (int l = 0; l < run_layers_; ++l) {
-        const int64_t each = (int64_t) layer_tokens_[(size_t) l] * K / NE;
+        const int T = layer_tokens_[(size_t) l];
+        const int64_t each = std::max<int64_t>(1, (int64_t) T * K / NE);
+        const double blob = (double) m_.pack().experts[(size_t) (tier_lo_ + l)].blob_bytes;
+        if (!multi) {
+            const int card = (tier_ && !tier_->shares().empty()) ? tier_->peer_card_index(l) : 0;
+            std::vector<int> ram;
+            int64_t main_rows = 0, peer_rows = 0;
+            double main_bytes = 0;
+            for (int e = NE - 1; e >= 0; --e) {
+                const core::ExpertTier::Source src = tier_->locate(l, e);
+                if (src.peer) {
+                    on_peer_[(size_t) l][(size_t) e] = (int8_t) card;
+                    peer_rows += each;
+                } else if (src.pinned) {
+                    ram.push_back(e);
+                } else {
+                    main_rows += each;
+                    if (!src.dev) main_bytes += blob;
+                }
+            }
+            const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
+                                        T, /*use_lead=*/true);
+            for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = (int8_t) card;
+            continue;
+        }
+        // Multi-peer makespan allocation across main GPU (-1) and all peer GPUs (0..nc-1).
+        const auto& cr = tier_->card_share_rates();
+        const double link0 = std::max(cr[0].link0, 1e9);
+        const double rows0 = std::max(cr[0].rows0, 1.0);
+        const DevTensor* qb = m_.tensor(tier_lo_ + l, "attn_q_b.weight");
+        const double pre_cyc = (qb && qb->type == GGML_TYPE_MXFP8) ? prefillp::kPreRouteCyclesMxfp8
+                                                                   : prefillp::kPreRouteCycles;
+        const double lead_s = cr[0].sm_hz0 > 0 ? (double) T * pre_cyc / cr[0].sm_hz0 : 0.0;
+        const double act_bytes = (double) basalt::prefill::mmq::q8_bytes(T, g_.n_embd);
+        const double out_row = 4.0 * (double) g_.n_embd;
+        const double red_bytes = (double) T * out_row;
+
+        std::vector<int64_t> p_rows((size_t) nc, 0);
+        std::vector<int> p_exp((size_t) nc, 0);
+        std::vector<double> p_ram_bytes((size_t) nc, 0.0);
+        std::vector<double> p_lead_s((size_t) nc, 0.0);
+        for (int c = 0; c < nc; ++c) {
+            const prefill::PeerShare* sh = share_at(c);
+            const double lk = std::max(cr[(size_t) c].link1, 1e9);
+            const double cap_s = sh ? (double) sh->stage_capacity(T) * blob / lk : 0.0;
+            p_lead_s[(size_t) c] = (lead_s > 0.0 && cap_s > 0.0) ? std::min(lead_s, cap_s) : 0.0;
+        }
         std::vector<int> ram;
-        int64_t main_rows = 0, peer_rows = 0;
-        double main_bytes = 0;
+        int64_t main_rows = 0;
+        double main_bytes = 0.0;
         for (int e = NE - 1; e >= 0; --e) {
             const core::ExpertTier::Source src = tier_->locate(l, e);
             if (src.peer) {
-                on_peer_[(size_t) l][(size_t) e] = 1;
-                peer_rows += each;
-            } else if (src.pinned) {
+                const int hc = tier_->home_card(l, e);
+                if (hc >= 0 && hc < nc && share_at(hc)) {
+                    on_peer_[(size_t) l][(size_t) e] = (int8_t) hc;
+                    p_rows[(size_t) hc] += each;
+                    ++p_exp[(size_t) hc];
+                    continue;
+                }
+            }
+            if (src.pinned) {
                 ram.push_back(e);
             } else {
                 main_rows += each;
-                if (!src.dev) main_bytes += (double) m_.pack().experts[(size_t) (tier_lo_ + l)].blob_bytes;
+                if (!src.dev) main_bytes += blob;
             }
         }
-        const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
-                                    layer_tokens_[(size_t) l], /*use_lead=*/true);
-        for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = 1;
+        // Choose the single peer card that uses Reduce (the one with the most resident rows).
+        int owner_c = -1;
+        for (int c = 0; c < nc; ++c)
+            if (share_at(c) && (owner_c < 0 || p_rows[(size_t) c] > p_rows[(size_t) owner_c])) owner_c = c;
+        const bool owner_can_red = owner_c >= 0 && share_at(owner_c)->can_reduce(T);
+
+        // Compute predicted layer makespan given candidate assignment to `cand` (-1 = main, 0..nc-1 = peer).
+        auto eval_makespan = [&](int cand) -> double {
+            const int64_t mr = main_rows + (cand == -1 ? each : 0);
+            const double mb = main_bytes + (cand == -1 ? blob : 0.0);
+            double gpu0_rx = std::max(0.0, mb - lead_s * link0);
+            double gpu0_tx = 0.0;
+            double worst = (double) mr / rows0;
+            for (int c = 0; c < nc; ++c) {
+                const int pe = p_exp[(size_t) c] + (cand == c ? 1 : 0);
+                if (pe == 0) continue;
+                const int64_t pr = p_rows[(size_t) c] + (cand == c ? each : 0);
+                const double pb = p_ram_bytes[(size_t) c] + (cand == c ? blob : 0.0);
+                const double lk = std::max(cr[(size_t) c].link1, 1e9);
+                const double r1 = std::max(cr[(size_t) c].rows1, 1.0);
+                const bool use_red = (c == owner_c && owner_can_red && pr > T);
+                const double ret_b = use_red ? red_bytes : (double) pr * out_row;
+                gpu0_rx += ret_b;
+                gpu0_tx += act_bytes;
+                const double t_stage = std::max(0.0, pb / lk - p_lead_s[(size_t) c]);
+                const double t_comp = (double) pr / r1;
+                const double t_ret = ret_b / lk;
+                const double t_act = act_bytes / lk;
+                // Peer pipelines staging with compute, after receiving activations; return follows compute (or overlaps raw).
+                const double t_p = use_red ? (t_act + std::max(t_stage, t_comp) + t_ret)
+                                           : (t_act + std::max({t_stage, t_comp, t_ret}));
+                if (t_p > worst) worst = t_p;
+            }
+            const double t_rx = gpu0_rx / link0;
+            const double t_tx = gpu0_tx / link0;
+            if (t_rx > worst) worst = t_rx;
+            if (t_tx > worst) worst = t_tx;
+            return worst;
+        };
+
+        for (int e : ram) {
+            int best = -1;
+            double best_t = eval_makespan(-1);
+            for (int c = 0; c < nc; ++c) {
+                if (!share_at(c)) continue;
+                const double t = eval_makespan(c);
+                if (t + 1e-9 < best_t) {
+                    best_t = t;
+                    best = c;
+                }
+            }
+            on_peer_[(size_t) l][(size_t) e] = (int8_t) best;
+            if (best == -1) {
+                main_rows += each;
+                main_bytes += blob;
+            } else {
+                p_rows[(size_t) best] += each;
+                ++p_exp[(size_t) best];
+                p_ram_bytes[(size_t) best] += blob;
+            }
+        }
     }
 }
 
@@ -521,7 +659,7 @@ int PrefillFfnImpl::group_copy_blobs(int64_t seq) const {
     for (int q = 0; q < kStageExperts; ++q) {
         const int e = g * kStageExperts + q;
         if (e >= g_.n_expert) break;
-        if (on_peer_[(size_t) l][(size_t) e]) continue;
+        if (on_peer_[(size_t) l][(size_t) e] >= 0) continue;
         if (tier_->locate(l, e).dev) continue;
         ++need;
     }
@@ -581,7 +719,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
         const int e = g * kStageExperts + q;
         if (e >= g_.n_expert) break;
         nq = q + 1;
-        if (on_peer_[(size_t) l][(size_t) e]) {
+        if (on_peer_[(size_t) l][(size_t) e] >= 0) {
             D.h_w_gu[q] = nullptr;
             D.h_w_dn[q] = nullptr;
             continue;
@@ -658,14 +796,14 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         }
         by[(size_t) h_ids_[e]].push_back(e);
     }
-    // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
-    // after them
-    const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
-    auto here = [&](int e) { return away[(size_t) e] ? (int64_t) 0 : (int64_t) by[(size_t) e].size(); };
+    // the main card's rows first, expert by expert (peer cards' experts take none here); each peer card's block after them
+    const int tl_cur = il - tier_lo_;
+    const std::vector<int8_t>& away = on_peer_[(size_t) tl_cur];
+    auto here = [&](int e) { return away[(size_t) e] >= 0 ? (int64_t) 0 : (int64_t) by[(size_t) e].size(); };
     int32_t tok_n = 0;
     std::vector<int64_t> start((size_t) NE + 1, 0);
     for (int e = 0; e < NE; ++e) {
-        if (!away[(size_t) e]) {
+        if (away[(size_t) e] < 0) {
             for (int32_t p : by[(size_t) e]) {
                 map_h[(size_t) p] = tok_n;
                 tok_h[tok_n++] = p / K;
@@ -673,13 +811,51 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         }
         start[(size_t) e + 1] = (int64_t) tok_n;
     }
-    const std::vector<int> peer = peer_order(il - tier_lo_);
-    int64_t end = 0;
+    const int nc = share_count();
+    std::vector<std::vector<int>> peer_lists((size_t) nc);
+    int owner_c = -1;
+    int64_t owner_rows = -1;
+    int active_peers = 0;
+    for (int c = 0; c < nc; ++c) {
+        peer_lists[(size_t) c] = peer_order(tl_cur, c);
+        if (peer_lists[(size_t) c].empty()) continue;
+        ++active_peers;
+        int64_t rsum = 0;
+        for (int e : peer_lists[(size_t) c]) rsum += (int64_t) by[(size_t) e].size();
+        if (rsum > owner_rows) {
+            owner_rows = rsum;
+            owner_c = c;
+        }
+    }
+    // Quantize activations once on the main card when needed (either main runs experts or P2P peers reuse xq_tok_).
+    const bool use_shared_xq = xq_tok_ != nullptr && active_peers > 0;
+    if (tok_n > 0 || use_shared_xq) {
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+        if (use_shared_xq) cudaEventRecord(xq_ev_, st);
+    }
+    const void* const peer_xq = use_shared_xq ? xq_tok_ : nullptr;
+    void* const peer_ev = use_shared_xq ? (void*) xq_ev_ : (void*) input_ready;
+
+    int64_t at = (int64_t) tok_n;
     const float* peer_acc = nullptr;
-    if (!peer.empty() &&
-        !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err, input_ready))
-        return false;
-    if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+    std::vector<int> launched_peers;
+    // Launch the largest peer first so its peer-side Reduce shrinks its rows_ slice to T rows, then all helper peers.
+    auto launch_one = [&](int c, bool allow_red) -> bool {
+        if (c < 0 || c >= nc || peer_lists[(size_t) c].empty()) return true;
+        int64_t end = at;
+        const float* acc = nullptr;
+        if (!start_peer(il, c, T, x, w, by, peer_lists[(size_t) c], at, end, map_h, acc, st, err, peer_ev, allow_red,
+                        peer_xq))
+            return false;
+        if (acc) peer_acc = acc;
+        at = end;
+        launched_peers.push_back(c);
+        return true;
+    };
+    if (owner_c >= 0 && !launch_one(owner_c, /*allow_red=*/true)) return false;
+    for (int c = 0; c < nc; ++c)
+        if (c != owner_c && !launch_one(c, /*allow_red=*/false)) return false;
+    if (tl_cur + 1 < run_layers_) prepare_peer(il + 1);
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the
     // compute stream never stalls behind copy_'s H2D prefetches mid-layer or right before weighted_sum_tokens.
@@ -719,12 +895,10 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     cudaEventRecord(h_done_[buf], st);
 
     const bool zero_copy = direct_weights(el, g_);
-    const bool defer_next = !peer.empty() && peer_acc != nullptr && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
-    const int tl_cur = il - tier_lo_;
+    const bool defer_next = !launched_peers.empty() && peer_acc != nullptr && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
     // On large-token layers where copy_ has slack, hold the next layer's H2D copies behind PeerShare::done_event() so
     // the reduced return transfer into main-card memory gets uncontested PCIe RX bandwidth.
     const int lim_layer = defer_next ? tl_cur : -1;
-    if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
@@ -782,10 +956,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         while (can_issue_next(lim_layer))
             if (!issue_next(err)) return false;
     }
-    if (!peer.empty() && !active_share(tl_cur)->join(st, err)) return false;
+    for (int c : launched_peers)
+        if (!share_at(c)->join(st, err)) return false;
     if (defer_next) {
-        if (void* ev = active_share(tl_cur)->done_event())
-            cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
+        for (int c : launched_peers)
+            if (void* ev = share_at(c)->done_event())
+                cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
         const int next_lim =
             (tl_cur + 1 < run_layers_ &&
              (int64_t) layer_tokens_[(size_t) (tl_cur + 1)] * (int64_t) g_.n_embd * 4 >= (128ll << 20))
