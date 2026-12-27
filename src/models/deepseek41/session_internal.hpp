@@ -85,6 +85,17 @@ struct WindowRows {
     // so multi-session batch windows project all R rows in a single dense_f32 pass instead of v.n serial passes.
     std::vector<float*> batch_erow_h, batch_erow_d;
     float* batch_ekv = nullptr;
+    // Batched fast wide-sampler staging (lazily allocated on first batch_draw_all; ~86 KiB).
+    struct BatchDrawBuf {
+        uint64_t row_seeds[kMaxRows];
+        uint64_t row_counters[kMaxRows];
+        int32_t row_drafts[kMaxRows];
+        int32_t row_q_ids[kMaxRows * kDsparkQMax];
+        float row_q_p[kMaxRows * kDsparkQMax];
+        int32_t picks[kMaxRows];
+    };
+    BatchDrawBuf* h_bdraw = nullptr;
+    BatchDrawBuf* d_bdraw = nullptr;
     // host, on the first card's: the drafter's feature rows on their way to it
     float *h_feat = nullptr, *h_dfeat = nullptr;
     // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
@@ -271,6 +282,8 @@ protected:
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_draw_together(const model::BatchView& v) override;
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:

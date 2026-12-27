@@ -177,6 +177,14 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 size_t native_mxfp8_packed_bytes(int n_in, int ncols);
 void native_mxfp8_pack_act(const void* x_q8_1, void* packed, int n_in, int ncols, void* stream);
 void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Paired and block-diagonal grouped variants reading activations repacked by native_mxfp8_pack_act /
+/// native_mxfp8_pack_act_grouped. Bitwise equal to native_mxfp8_mmvq_pair / native_mxfp8_mmvq_grouped.
+void native_mxfp8_mmvq_pair_packed(const void* weights0, const void* weights1, const void* packed, float* y0, float* y1,
+                                   int n_in, int n_out, int ncols, void* stream);
+size_t native_mxfp8_packed_grouped_bytes(int n_in, int n_groups, int ncols);
+void native_mxfp8_pack_act_grouped(const void* x_q8_1, void* packed, int n_in, int n_groups, int ncols, void* stream);
+void native_mxfp8_mmvq_grouped_packed(const void* weights, const void* packed, float* y, int n_in, int n_out,
+                                      int n_groups, int ncols, void* stream);
 /// Rearrange a 3072 x {2048, 4096, 6144, 12288} MXFP8 matrix in place into 16-row paired tiles using temporary device
 /// scratch (size + 4 bytes). Leaves weights untouched with packed=false if any non-finite E4M3 code is found.
 bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed);

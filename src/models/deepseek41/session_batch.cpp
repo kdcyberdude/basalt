@@ -167,6 +167,157 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return h_next_;
 }
 
+bool Session::batch_draw_together(const model::BatchView& v) {
+    if (v.n < 2) return false;
+    const model::BatchWindow::Seg& s0 = v.w.segs[0];
+    const Session* lead = static_cast<const Session*>(v.ss[0]);
+    const int V = g_.n_vocab;
+    const auto row_ok = [&](const kernels::SamplerParams& p) {
+        return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f &&
+               p.logit_bias == nullptr && p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 &&
+               p.xtc_prob <= 0.0f && p.dyna_low == p.dyna_high && p.smooth_factor == 0.0f && p.tfs_z <= 0.0f &&
+               p.typical_p <= 0.0f && p.top_a <= 0.0f && p.row_offsets == nullptr &&
+               kernels::sampler_list_len(p.top_k, V) == V;
+    };
+    int total = 0;
+    for (int i = 0; i < v.n; ++i) {
+        const Session* s = static_cast<const Session*>(v.ss[i]);
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (!s->draw_kernel_ || s->history_len_ > 0 || sg.rows < 1 || v.head[i] != sg.rows ||
+            sg.row0 != s0.row0 + total || total + sg.rows > kMaxRows || !row_ok(s->sampling_))
+            return false;
+        if (i > 0 && !kernels::sampler_rows_share(lead->sampling_, s->sampling_)) return false;
+        total += sg.rows;
+    }
+    return total > 0;
+}
+
+bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    ToCard hc(*this, head_);
+    WindowRows& wr = *rows_[(size_t) head_];
+    if (!wr.h_bdraw && !wr.host(wr.h_bdraw, 1)) {
+        err = "out of pinned host memory for batch draw";
+        return false;
+    }
+    if (!wr.d_bdraw && !wr.buf(wr.d_bdraw, 1)) {
+        err = "out of device memory for batch draw";
+        return false;
+    }
+    WindowRows::BatchDrawBuf& hb = *wr.h_bdraw;
+    WindowRows::BatchDrawBuf& db = *wr.d_bdraw;
+    int off[kMaxSegs] = {};
+    uint8_t slot_of[kMaxRows] = {};
+    uint8_t local_row[kMaxRows] = {};
+    int total = 0;
+    bool any_drawn = false;
+    for (int i = 0; i < v.n; ++i) {
+        const Session* s = static_cast<const Session*>(v.ss[i]);
+        const int h = v.head[i];
+        off[i] = total;
+        const int nd = (h > 1 && s->h_drawn_) ? std::min(s->sampling_.n_drawn, h) : 0;
+        for (int j = 0; j < h; ++j) {
+            const int t = total + j;
+            hb.row_seeds[t] = s->sampling_.seed;
+            hb.row_counters[t] = s->sampling_.counter + (uint64_t) j;
+            slot_of[t] = (uint8_t) i;
+            local_row[t] = (uint8_t) j;
+            if (j < nd) {
+                hb.row_drafts[t] = s->h_drawn_->ids[j];
+                std::memcpy(hb.row_q_ids + (size_t) t * kDsparkQMax, s->h_drawn_->q_ids + (size_t) j * kDsparkQMax,
+                            (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(hb.row_q_p + (size_t) t * kDsparkQMax, s->h_drawn_->q_p + (size_t) j * kDsparkQMax,
+                            (size_t) kDsparkQMax * sizeof(float));
+                any_drawn = true;
+            } else {
+                hb.row_drafts[t] = -1;
+            }
+        }
+        total += h;
+    }
+    const Session* lead = static_cast<const Session*>(v.ss[0]);
+    const cudaStream_t st = v.stream;
+    const size_t V = (size_t) g_.n_vocab;
+    // Upload seeds, counters, and (if any slot has drawn drafts) drafts/proposals.
+    if (cudaMemcpyAsync(db.row_seeds, hb.row_seeds, (size_t) total * sizeof(uint64_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(db.row_counters, hb.row_counters, (size_t) total * sizeof(uint64_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        err = "the batch draw seeds upload failed";
+        return false;
+    }
+    kernels::SamplerParams shared = lead->sampling_;
+    shared.row_seeds = db.row_seeds;
+    shared.row_counters = db.row_counters;
+    if (any_drawn) {
+        if (cudaMemcpyAsync(db.row_drafts, hb.row_drafts, (size_t) total * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(db.row_q_ids, hb.row_q_ids, (size_t) total * kDsparkQMax * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(db.row_q_p, hb.row_q_p, (size_t) total * kDsparkQMax * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            err = "the batch draw drafts upload failed";
+            return false;
+        }
+        shared.drafts = db.row_drafts;
+        shared.q_ids = db.row_q_ids;
+        shared.q_p = db.row_q_p;
+        shared.q_n = kDsparkQMax;
+        shared.n_drawn = total;
+    } else {
+        shared.drafts = nullptr;
+        shared.q_ids = nullptr;
+        shared.q_p = nullptr;
+        shared.q_n = 0;
+        shared.n_drawn = 0;
+    }
+    const float* blogits = lead->blogits_ + (size_t) v.w.segs[0].row0 * V;
+    if (!kernels::try_sample_wide_fast(blogits, total, g_.n_vocab, shared, db.picks, st)) {
+        // Fallback to per-slot batch_draw when fast path declines.
+        for (int i = 0; i < v.n; ++i) {
+            if (v.head[i] > 0 && (picks[i] = static_cast<Session*>(v.ss[i])->batch_draw(v, i, err)) == nullptr)
+                return false;
+        }
+        return true;
+    }
+    if (cudaMemcpyAsync(hb.picks, db.picks, (size_t) total * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        core::window_sync::host_sync(st) != cudaSuccess) {
+        err = "the batch draw sync failed";
+        return false;
+    }
+    bool any_fb = false;
+    for (int t = 0; t < total; ++t) {
+        if (hb.picks[t] >= 0) continue;
+        const int si = slot_of[t];
+        const int lr = local_row[t];
+        Session* s = static_cast<Session*>(v.ss[si]);
+        kernels::SamplerParams rp = s->sampling_;
+        rp.counter = s->sampling_.counter + (uint64_t) lr;
+        if (v.head[si] > 1 && lr < s->sampling_.n_drawn && s->h_drawn_ && s->d_drawn_) {
+            if (cudaMemcpyAsync(s->d_drawn_, s->h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                err = "the fallback drawn drafts upload failed";
+                return false;
+            }
+            rp.n_drawn = 1;
+            rp.drafts = s->d_drawn_->ids + lr;
+            rp.q_ids = s->d_drawn_->q_ids + (size_t) lr * kDsparkQMax;
+            rp.q_p = s->d_drawn_->q_p + (size_t) lr * kDsparkQMax;
+        } else {
+            rp.n_drawn = 0;
+            rp.drafts = nullptr;
+            rp.q_ids = nullptr;
+            rp.q_p = nullptr;
+            rp.q_n = 0;
+        }
+        kernels::sample_tokens(s->logits_ + (size_t) lr * V, 1, g_.n_vocab, nullptr, 0, rp, db.picks + t, st);
+        if (cudaMemcpyAsync(hb.picks + t, db.picks + t, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            err = "the fallback pick copy failed";
+            return false;
+        }
+        any_fb = true;
+    }
+    if (any_fb && core::window_sync::host_sync(st) != cudaSuccess) {
+        err = "the fallback pick sync failed";
+        return false;
+    }
+    for (int i = 0; i < v.n; ++i) picks[i] = hb.picks + off[i];
+    return true;
+}
+
 // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
 // where the engine is served.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
@@ -402,7 +553,10 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
                              kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
     if (use_vhead) {
         kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
-        kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
+        if (head->type == 30)
+            kernels::bf16_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
+        else
+            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
         batch_head_approx_ = true;
     } else {
         dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);

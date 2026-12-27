@@ -91,11 +91,38 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    // Reuse unused CardScratch::attn (R_max * 128 KiB) for bitwise-exact packed MXFP8 activations at R >= 6:
+    // pk_x holds packed xq_ (shared read-only by br_[0] wkv and ms wq_a); pk_q sits disjointly after it for wq_b.
+    void* const pk_x = (R >= 6 && attn_) ? static_cast<void*>(attn_) : nullptr;
+    const size_t pk_q_off = pk_x ? ((kernels::native_mxfp8_packed_bytes(kAttnEmbd, R) + 255) & ~(size_t) 255) : 0;
+    void* const pk_q = pk_x ? static_cast<void*>(reinterpret_cast<uint8_t*>(attn_) + pk_q_off) : nullptr;
+    const bool pack_x = pk_x && (wkv->type == 46 || qa->type == 46);
+    if (pack_x) kernels::native_mxfp8_pack_act(xq_, pk_x, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
+    // When running eagerly (non-captured batch/decode), bound indexer capacity to each segment's actual visible
+    // compressed rows and skip scoring/selection altogether whenever every visible row fits inside kTopK.
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool eager = (cudaStreamIsCapturing(ms, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone);
+    const int full_comp = ratio ? (ctx_ / ratio + 1) : 0;
+    int seg_vis[kMaxRows];
+    bool all_idx_short = indexing && eager;
+    if (indexing) {
+        for (int i = 0; i < n_segs; ++i) {
+            if (eager && seg[i]->staged_pos_ >= 0) {
+                const int64_t max_pos = seg[i]->staged_pos_ + nr[i] - 1;
+                seg_vis[i] = (int) std::min<int64_t>(full_comp, std::max<int64_t>(0, (max_pos + 1) / ratio));
+                if (seg_vis[i] > kTopK) all_idx_short = false;
+            } else {
+                seg_vis[i] = full_comp;
+                all_idx_short = false;
+            }
+        }
+    }
     IndexerArgs ia;
     const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
+        ia.n_comp = std::max(1, seg_vis[i]);
         ia.comp_ik = seg[i]->comp_ik_[ks];
         ia.cand_ids = cand_ + (size_t) row0[i] * kMaxCandBlocks;
         ia.cand_n = cand_n_ + row0[i];
@@ -105,7 +132,10 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     };
     {
         const kernels::PdlScope pdl_off(false);
-        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        if (pack_x && wkv->type == 46)
+            kernels::native_mxfp8_mmvq_packed(wkv->ptr, pk_x, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        else
+            kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
         if (n_segs == 1) {
             kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
@@ -146,39 +176,61 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             ia.ratio = ratio;
             ia.format = fmt_;
             ia.n_embd = kAttnEmbd;
-            ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
+            ia.n_comp = full_comp;   // bounded per segment when eager
             ia.w_q = (const uint16_t*) iqb->ptr;
             ia.w_proj = (const uint16_t*) ipj->ptr;
             ia.rope_freq = freq_[1];
-            index_seg(0);
+            if (all_idx_short) {
+                const bool l1 = ia.mode == IndexMode::Level1;
+                indexer_fill_all(qpos, R, ratio, full_comp, l1 ? ia.block_size : 0, ids_, idn_,
+                                 l1 ? cand_ : nullptr, l1 ? cand_n_ : nullptr, br_[1]);
+            } else if (!eager || seg_vis[0] > kTopK) {
+                index_seg(0);
+            }
         }
     }
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
     if (touched(il, At::Qa)) {   // the step comes before the latent's norm
-        kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
+        if (pack_x && qa->type == 46)
+            kernels::native_mxfp8_mmvq_packed(qa->ptr, pk_x, qr_, kAttnEmbd, kAttnQRank, R, stream);
+        else
+            kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
         adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
         q_latent_norm(qw, R, qr_, xq2_, stream);
     } else {
-        q_latent(xq_, qw, R, qr_, xq2_, stream);
+        q_latent(xq_, qw, R, qr_, xq2_, stream, pack_x ? pk_x : nullptr);
     }
-    if (indexing) {
+    if (indexing && !all_idx_short) {
         const kernels::PdlScope pdl_off(false);
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
+        const bool l1 = ia.mode == IndexMode::Level1;
         for (int i = 0; i < n_segs; ++i) {
+            if (eager && seg_vis[i] <= kTopK) {
+                indexer_fill_all(dpos(i), nr[i], ratio, full_comp, l1 ? ia.block_size : 0,
+                                 ids_ + (size_t) row0[i] * kTopK, idn_ + row0[i],
+                                 l1 ? cand_ + (size_t) row0[i] * kMaxCandBlocks : nullptr,
+                                 l1 ? cand_n_ + row0[i] : nullptr, br_[1]);
+                continue;
+            }
             if (i > 0) index_seg(i);
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
     if (touched(il, At::Qb)) {   // and before the heads' rotation
-        kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+        if (pk_q && qb->type == 46) {
+            kernels::native_mxfp8_pack_act(xq2_, pk_q, kAttnQRank, R, stream);
+            kernels::native_mxfp8_mmvq_packed(qb->ptr, pk_q, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+        } else {
+            kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+        }
         adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
         rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
     } else {
-        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream, pk_q);
     }
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
@@ -234,7 +286,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream, pk_x);
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
     return true;

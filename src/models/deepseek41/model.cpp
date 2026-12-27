@@ -905,16 +905,17 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     }
     if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
         warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
-    // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
-    // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
+    // Allocate and pack the optional 2-bit verify-head proxy (Q6_K or BF16) strictly after expert-tier attachment so
+    // zero expert slots are ever displaced and tight cards pay 0 bytes.
     const DevTensor* head = tensor("output.weight");
-    const bool q6k_head = head && head->ptr && head->type == 14 &&
+    const bool vhead_ok = head && head->ptr && (head->type == 14 || head->type == 30) &&
                           kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1);
-    const size_t pb = q6k_head ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
-    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes() : 0;
+    const bool bf16_head = vhead_ok && head->type == 30;
+    const size_t pb = vhead_ok ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
+    const size_t wsb = vhead_ok ? kernels::q6k_vhead_scratch_bytes() : 0;
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
     const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
-        if (!q6k_head || card < 0 || card >= cards()) return false;
+        if (!vhead_ok || card < 0 || card >= cards()) return false;
         core::OnDevice here(card_device(card));
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -934,19 +935,28 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         // Preserve remaining KV growth room and kernel-module room beside free_floor.
         b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
         b.proxy_bytes = need_bytes;
+        if (bf16_head) {
+            // BF16 output.weight is 1.32 GB (6.4x the 197 MiB proxy); allocate post-tier whenever free VRAM
+            // keeps >= 1 GiB headroom above free_floor + proxy (displacing zero expert slots).
+            constexpr uint64_t kBf16VheadKeep = 1024ull << 20;
+            return b.free_bytes >= b.free_floor + kBf16VheadKeep + b.proxy_bytes;
+        }
         return vhead_proxy_fits(b);
     };
-    if (q6k_head) {
+    if (vhead_ok) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
         const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
         if (can_fit_vhead(head_card(), need)) {
             core::OnDevice here(head->device);
             if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
                 cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
-                kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+                if (bf16_head)
+                    kernels::bf16_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+                else
+                    kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
                 if (cudaDeviceSynchronize() == cudaSuccess) {
-                    basalt::log::info("basalt deepseek41", "q6k_vhead proxy: %.0f MiB on GPU %d",
-                                      (double) pb / (1024.0 * 1024.0), head->device);
+                    basalt::log::info("basalt deepseek41", "%s_vhead proxy: %.0f MiB on GPU %d",
+                                      bf16_head ? "bf16" : "q6k", (double) pb / (1024.0 * 1024.0), head->device);
                     for (auto& s : sessions)
                         if (s) attach_session_vhead(*s);
                 } else {

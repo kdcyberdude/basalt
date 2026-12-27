@@ -847,8 +847,16 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         return false;
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    const size_t pk_cap = attn_ ? (size_t) m_.batch_rows() * kAttnHeads * kAttnHeadDim * sizeof(float) : 0;
+    const bool pk_gu = T >= 6 && attn_ && gt->type == 46 && up->type == 46 &&
+                       kernels::native_mxfp8_packed_bytes(kAttnEmbd, T) <= pk_cap;
+    const bool pk_dn = T >= 6 && attn_ && dn->type == 46 && (nf % 128) == 0 &&
+                       kernels::native_mxfp8_packed_bytes(nf, T) <= pk_cap;
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
-    if (gt->type == 46 && up->type == 46) {
+    if (pk_gu) {
+        kernels::native_mxfp8_pack_act(sh_q1_, attn_, kAttnEmbd, T, stream);
+        kernels::native_mxfp8_mmvq_pair_packed(gt->ptr, up->ptr, attn_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
+    } else if (gt->type == 46 && up->type == 46) {
         kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
     } else {
         kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
@@ -856,7 +864,12 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     }
     adapt(il, {{At::Gate, sh_g_}, {At::Up, sh_u_}}, x, T, 0, stream);
     kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
-    kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    if (pk_dn) {
+        kernels::native_mxfp8_pack_act(sh_q2_, attn_, nf, T, stream);
+        kernels::native_mxfp8_mmvq_packed(dn->ptr, attn_, out, nf, kAttnEmbd, T, stream);
+    } else {
+        kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    }
     if (touched(il, At::Down)) {
         kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, T, nf, nf, stream);
         adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);

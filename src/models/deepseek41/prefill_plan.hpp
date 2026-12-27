@@ -30,7 +30,7 @@ constexpr int kEngramRows = 2048;                  // tokens of Engram rows a ch
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU output rows for heterogeneous prefill
-constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
+constexpr int kStepPrompt = 128;                   // a prompt this short reads kMaxWindow decode windows at a time beside the warm VRAM tier
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 

@@ -249,6 +249,34 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
     indexer_rank(a, qr, pos, n_tokens, workspace, stream);
 }
 
+namespace {
+__global__ void __launch_bounds__(256) indexer_fill_all_kernel(
+    const int32_t* __restrict__ pos, int ratio, int n_comp_cap, int block_size,
+    int32_t* __restrict__ out_ids, int32_t* __restrict__ out_n,
+    int32_t* __restrict__ cand_ids, int32_t* __restrict__ cand_n) {
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int nv = max(0, min(min(n_comp_cap, kTopK), (pos[r] + 1) / ratio));
+    int32_t* o = out_ids + (size_t) r * kTopK;
+    for (int j = tid; j < kTopK; j += 256) o[j] = j < nv ? j : -1;
+    if (tid == 0) out_n[r] = nv;
+    if (cand_ids && block_size > 0) {
+        const int nb = min(kMaxCandBlocks, (nv + block_size - 1) / block_size);
+        int32_t* c = cand_ids + (size_t) r * kMaxCandBlocks;
+        for (int j = tid; j < kMaxCandBlocks; j += 256) c[j] = j < nb ? j : -1;
+        if (tid == 0 && cand_n) cand_n[r] = nb;
+    }
+}
+}  // namespace
+
+void indexer_fill_all(const int32_t* pos, int n_rows, int ratio, int n_comp_cap, int block_size,
+                      int32_t* out_ids, int32_t* out_n, int32_t* cand_ids, int32_t* cand_n, void* stream) {
+    if (n_rows < 1 || ratio < 1) throw std::invalid_argument("indexer_fill_all: bad args");
+    indexer_fill_all_kernel<<<(unsigned) n_rows, 256, 0, as_stream(stream)>>>(
+        pos, ratio, n_comp_cap, block_size, out_ids, out_n, cand_ids, cand_n);
+    check_launch("indexer_fill_all");
+}
+
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) throw std::invalid_argument("indexer_rank: bad args");
     cudaStream_t s = as_stream(stream);

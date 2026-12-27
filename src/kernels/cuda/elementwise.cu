@@ -338,17 +338,36 @@ __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst,
     scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
 }
 __global__ void scatter_rows_signal_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
-                                           int64_t w4, const int32_t* __restrict__ count, uint32_t* done_cnt,
+                                           int64_t n, int64_t w4, const int32_t* __restrict__ count, uint32_t* done_cnt,
                                            uint32_t* sig_dst, const uint32_t* __restrict__ sig_val) {
-    scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
+    const int64_t n_act = count ? (int64_t) (*count < 0 ? 0 : (*count > n ? (int32_t) n : *count)) : n;
+    if (n_act == 0) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            const uint32_t val = *sig_val;
+            if (val != 0u) doorbell_store_release(sig_dst, val);
+        }
+        return;
+    }
+    const unsigned active_blocks = (unsigned) (n_act < (int64_t) gridDim.x ? n_act : (int64_t) gridDim.x);
+    if (blockIdx.x >= active_blocks) return;
+    for (int64_t r = (int64_t) blockIdx.x; r < n_act; r += (int64_t) active_blocks) {
+        const float4* s = src + r * w4;
+        float4* d = dst + (int64_t) rows[r] * w4;
+        for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        const unsigned arrived = atomicAdd(done_cnt, 1u) + 1u;
-        if (arrived == gridDim.x) {
-            *done_cnt = 0u;
+        if (active_blocks == 1u) {
             const uint32_t val = *sig_val;
             if (val != 0u) doorbell_store_release(sig_dst, val);
+        } else {
+            const unsigned arrived = atomicAdd(done_cnt, 1u) + 1u;
+            if (arrived == active_blocks) {
+                *done_cnt = 0u;
+                const uint32_t val = *sig_val;
+                if (val != 0u) doorbell_store_release(sig_dst, val);
+            }
         }
     }
 }
@@ -380,8 +399,9 @@ void scatter_rows_f32_signal(const float* src, float* dst, const int32_t* rows, 
         basalt::log::error("basalt", "scatter_rows_f32_signal: alignment/width precondition failed");
         std::exit(1);
     }
-    scatter_rows_signal_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(
-        (const float4*) src, (float4*) dst, rows, width / 4, count, done_cnt, sig_dst, sig_val);
+    const unsigned grid = (unsigned) (n < 32 ? n : 32);
+    scatter_rows_signal_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) src, (float4*) dst, rows, n, width / 4, count, done_cnt, sig_dst, sig_val);
     check_launch("scatter_rows_f32_signal");
 }
 void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {

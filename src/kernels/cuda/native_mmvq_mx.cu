@@ -449,7 +449,7 @@ __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint
 }
 
 /// Two equal-shape matrices sharing one Q8_1 input: blockIdx.y selects matrix 0 or 1, blockIdx.z the column tile.
-template <int TY, int CT, int WPB, int RPB = 16>
+template <int TY, int CT, int WPB, int RPB = 16, bool PK = false>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_pair_kernel(
     const uint8_t* __restrict__ W0, const uint8_t* __restrict__ W1, const uint32_t* __restrict__ X,
     float* __restrict__ Y0, float* __restrict__ Y1, int n_in, int n_out, int ncols) {
@@ -459,13 +459,14 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_pair_kernel(
     const uint8_t* W = blockIdx.y == 0 ? W0 : W1;
     float* Y = blockIdx.y == 0 ? Y0 : Y1;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, false, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
-                                           (int) blockIdx.x * RPB, (int) blockIdx.z * 8 * CT, (int) threadIdx.x,
-                                           s_part);
+    mx_mmvq_stage<TY, CT, WPB, false, RPB, false, false, 0, false, PK>(W, X, Y, n_in, ncols, x_col_words,
+                                                                       (int64_t) n_out, (int) blockIdx.x * RPB,
+                                                                       (int) blockIdx.z * 8 * CT, (int) threadIdx.x,
+                                                                       s_part);
 }
 
 /// Block-diagonal grouped variant: group blockIdx.y, rows [RPB * blockIdx.x, + RPB), columns [8 CT blockIdx.z, + 8 CT).
-template <int TY, int CT, int WPB = 8, int RPB = 16>
+template <int TY, int CT, int WPB = 8, int RPB = 16, bool PK = false>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_grouped_kernel(const uint8_t* __restrict__ W,
                                                                    const uint32_t* __restrict__ X,
                                                                    float* __restrict__ Y, int n_in, int n_out,
@@ -476,10 +477,12 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_grouped_kernel(const uint8_t
     const int grp = (int) blockIdx.y;
     const int64_t rb = row_bytes<TY>(n_in);
     const int64_t group_x_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, false, RPB>(W + (int64_t) grp * n_out * rb, X + (int64_t) grp * group_x_words,
-                                           Y + (int64_t) grp * n_out, n_in, ncols, (int64_t) n_groups * group_x_words,
-                                           (int64_t) n_groups * n_out, (int) blockIdx.x * RPB,
-                                           (int) blockIdx.z * 8 * CT, (int) threadIdx.x, s_part);
+    const uint32_t* x_grp = PK ? (X + (int64_t) grp * (n_in / 32) * ((ncols + 7) >> 3) * 72)
+                               : (X + (int64_t) grp * group_x_words);
+    mx_mmvq_stage<TY, CT, WPB, false, RPB, false, false, 0, false, PK>(
+        W + (int64_t) grp * n_out * rb, x_grp, Y + (int64_t) grp * n_out, n_in, ncols,
+        (int64_t) n_groups * group_x_words, (int64_t) n_groups * n_out, (int) blockIdx.x * RPB,
+        (int) blockIdx.z * 8 * CT, (int) threadIdx.x, s_part);
 }
 
 /// Listed rows: column blockIdx.y's rows list[c * cap + i] for i < count[c] (16 a block), their logits into
@@ -692,6 +695,8 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
 // (4 g + t) * 2, then [64, 72) the 8 columns' block scales as floats. Columns past ncols are zero, as the plain kernel reads them.
 __global__ void __launch_bounds__(64) mx_pack_act_kernel(const uint32_t* __restrict__ X, uint32_t* __restrict__ P, int ncols,
                                                          int ntiles, int64_t xw) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int rec = blockIdx.x, u = rec / ntiles, tile = rec % ntiles, i = threadIdx.x;
     uint32_t* out = P + (int64_t) rec * 72;
     if (i < 32) {
@@ -707,6 +712,38 @@ __global__ void __launch_bounds__(64) mx_pack_act_kernel(const uint32_t* __restr
         const int col = tile * 8 + (i - 32);
         float d = 0.0f;
         if (col < ncols) d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(X + col * xw + 9 * u)[0]));
+        out[64 + (i - 32)] = __float_as_uint(d);
+    }
+}
+
+__global__ void __launch_bounds__(64) mx_pack_act_grouped_kernel(const uint32_t* __restrict__ X, uint32_t* __restrict__ P,
+                                                                 int nb, int n_groups, int ncols, int ntiles) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int rec = blockIdx.x;
+    const int tile = rec % ntiles;
+    const int gu = rec / ntiles;
+    const int grp = gu / nb;
+    const int u = gu % nb;
+    const int i = threadIdx.x;
+    const int64_t group_xw = (int64_t) nb * 9;
+    const int64_t col_xw = (int64_t) n_groups * group_xw;
+    const uint32_t* Xg = X + (int64_t) grp * group_xw;
+    uint32_t* out = P + (int64_t) rec * 72;
+    if (i < 32) {
+        const int g = i >> 2, t = i & 3, col = tile * 8 + g;
+        uint32_t q0 = 0, q1 = 0;
+        if (col < ncols) {
+            q0 = Xg[(int64_t) col * col_xw + 9 * u + 1 + t];
+            q1 = Xg[(int64_t) col * col_xw + 9 * u + 5 + t];
+        }
+        out[2 * i] = q0;
+        out[2 * i + 1] = q1;
+    } else if (i < 40) {
+        const int col = tile * 8 + (i - 32);
+        float d = 0.0f;
+        if (col < ncols)
+            d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(Xg + (int64_t) col * col_xw + 9 * u)[0]));
         out[64 + (i - 32)] = __float_as_uint(d);
     }
 }
@@ -730,8 +767,8 @@ void native_mxfp8_pack_act(const void* x_q8_1, void* packed, int n_in, int ncols
     if (!x_q8_1 || !packed || (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(packed) & 15) != 0)
         throw std::invalid_argument("native MXFP8 pack: null or misaligned pointer");
     const int nb = n_in / 32, ntiles = (ncols + 7) / 8;
-    mx_pack_act_kernel<<<nb * ntiles, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const uint32_t*>(x_q8_1), static_cast<uint32_t*>(packed), ncols, ntiles, (int64_t) nb * 9);
+    launch_pdl(mx_pack_act_kernel, dim3((unsigned) (nb * ntiles)), dim3(64), 0, static_cast<cudaStream_t>(stream),
+               static_cast<const uint32_t*>(x_q8_1), static_cast<uint32_t*>(packed), ncols, ntiles, (int64_t) nb * 9);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 pack launch: ") + cudaGetErrorString(e));
 }
@@ -743,11 +780,118 @@ void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y,
     if (!weights || !packed || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(packed) & 15) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
         throw std::invalid_argument("native MXFP8 packed MMVQ: null or misaligned pointer");
-    const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) ((ncols + 31) / 32));
-    launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, false, true>, grid, dim3(256), 0, static_cast<cudaStream_t>(stream),
-               static_cast<const uint8_t*>(weights), static_cast<const uint32_t*>(packed), y, n_in, n_out, n_out, ncols);
+    const int nb = n_in / 32;
+    const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
+    const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* p = static_cast<const uint32_t*>(packed);
+    if (ct == 1) {
+        if (nb >= 48)
+            launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        else
+            launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+    } else if (ct == 2) {
+        if (nb >= 48)
+            launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        else
+            launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+    } else {
+        launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 packed MMVQ launch: ") + cudaGetErrorString(e));
+}
+
+void native_mxfp8_mmvq_pair_packed(const void* weights0, const void* weights1, const void* packed, float* y0, float* y1,
+                                   int n_in, int n_out, int ncols, void* stream) {
+    check_packed(n_in, ncols);
+    if (n_out <= 0 || n_out % kRowsPerBlock != 0)
+        throw std::invalid_argument("native MXFP8 packed paired MMVQ requires n_out a multiple of 16");
+    if (!weights0 || !weights1 || !packed || !y0 || !y1 || (reinterpret_cast<uintptr_t>(weights0) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(weights1) & 7) != 0 || (reinterpret_cast<uintptr_t>(packed) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(y0) & 3) != 0 || (reinterpret_cast<uintptr_t>(y1) & 3) != 0)
+        throw std::invalid_argument("native MXFP8 packed paired MMVQ: null or misaligned pointer");
+    const int nb = n_in / 32;
+    const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
+    const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w0 = static_cast<const uint8_t*>(weights0);
+    const auto* w1 = static_cast<const uint8_t*>(weights1);
+    const auto* p = static_cast<const uint32_t*>(packed);
+    if (ct == 1) {
+        if (nb >= 48)
+            launch_pdl(mx_mmvq_pair_kernel<46, 1, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        else
+            launch_pdl(mx_mmvq_pair_kernel<46, 1, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+    } else if (ct == 2) {
+        if (nb >= 48)
+            launch_pdl(mx_mmvq_pair_kernel<46, 2, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        else
+            launch_pdl(mx_mmvq_pair_kernel<46, 2, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+    } else {
+        launch_pdl(mx_mmvq_pair_kernel<46, 4, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("native MXFP8 packed paired MMVQ launch: ") + cudaGetErrorString(e));
+}
+
+size_t native_mxfp8_packed_grouped_bytes(int n_in, int n_groups, int ncols) {
+    check_packed(n_in, ncols);
+    if (n_groups <= 0 || n_groups > 65535)
+        throw std::invalid_argument("native MXFP8 packed grouped MMVQ requires n_groups in 1..65535");
+    return (size_t) n_groups * native_mxfp8_packed_bytes(n_in, ncols);
+}
+
+void native_mxfp8_pack_act_grouped(const void* x_q8_1, void* packed, int n_in, int n_groups, int ncols, void* stream) {
+    check_packed(n_in, ncols);
+    if (n_groups <= 0 || n_groups > 65535)
+        throw std::invalid_argument("native MXFP8 pack grouped: n_groups in 1..65535");
+    if (!x_q8_1 || !packed || (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(packed) & 15) != 0)
+        throw std::invalid_argument("native MXFP8 pack grouped: null or misaligned pointer");
+    const int nb = n_in / 32, ntiles = (ncols + 7) / 8;
+    launch_pdl(mx_pack_act_grouped_kernel, dim3((unsigned) (n_groups * nb * ntiles)), dim3(64), 0,
+               static_cast<cudaStream_t>(stream), static_cast<const uint32_t*>(x_q8_1), static_cast<uint32_t*>(packed),
+               nb, n_groups, ncols, ntiles);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("native MXFP8 pack grouped launch: ") + cudaGetErrorString(e));
+}
+
+void native_mxfp8_mmvq_grouped_packed(const void* weights, const void* packed, float* y, int n_in, int n_out,
+                                      int n_groups, int ncols, void* stream) {
+    check_packed(n_in, ncols);
+    if (n_out <= 0 || n_out % kRowsPerBlock != 0)
+        throw std::invalid_argument("native MXFP8 packed grouped MMVQ requires n_out a multiple of 16");
+    if (n_groups <= 0 || n_groups > 65535)
+        throw std::invalid_argument("native MXFP8 packed grouped MMVQ requires n_groups in 1..65535");
+    if (!weights || !packed || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(packed) & 15) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
+        throw std::invalid_argument("native MXFP8 packed grouped MMVQ: null or misaligned pointer");
+    const int nb = n_in / 32;
+    const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
+    const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
+                    (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* p = static_cast<const uint32_t*>(packed);
+    if (ct == 1) {
+        if (nb >= 48)
+            launch_pdl(mx_mmvq_grouped_kernel<46, 1, 16, 16, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        else
+            launch_pdl(mx_mmvq_grouped_kernel<46, 1, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+    } else if (ct == 2) {
+        if (nb >= 48)
+            launch_pdl(mx_mmvq_grouped_kernel<46, 2, 16, 16, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        else
+            launch_pdl(mx_mmvq_grouped_kernel<46, 2, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+    } else {
+        launch_pdl(mx_mmvq_grouped_kernel<46, 4, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("native MXFP8 packed grouped MMVQ launch: ") + cudaGetErrorString(e));
 }
 
 bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed) {

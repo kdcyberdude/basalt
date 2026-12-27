@@ -147,6 +147,11 @@ bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, v
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
                         const SamplerParams* host_params, int* out, void* stream);
 
+// Fast zero-radix-sort whole-vocab wide sampler (arbitrary n_vocab, plain & speculative drafts). Writes -1 to out[t]
+// for any rare overflow/boundary row so the caller falls back to sample_tokens() with the exact same Philox seed.
+bool try_sample_wide_fast(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p,
+                          int* out, void* stream);
+
 // The wide path's buffers on `stream` (about 16 bytes per vocabulary entry plus the sort's), made now: false when the
 // memory cannot be had.  A request that samples a list longer than 64 entries reserves them before its first window.
 bool sampler_wide_reserve(int n_vocab, void* stream);

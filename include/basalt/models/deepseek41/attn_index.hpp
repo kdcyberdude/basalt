@@ -160,6 +160,12 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream);
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream);
 
+/// Exact fast-path when every row's visible compressed count `(pos[r] + 1) / ratio <= kTopK`: fills `out_ids[r]` with
+/// `0..nv-1` (padded with `-1`), `out_n[r] = nv`, and (when `cand_ids != nullptr` and `block_size > 0`) `cand_ids[r]`
+/// with `0..nb-1` (padded with `-1`), `cand_n[r] = nb`. Bitwise identical to running `indexer_select`.
+void indexer_fill_all(const int32_t* pos, int n_rows, int ratio, int n_comp_cap, int block_size,
+                      int32_t* out_ids, int32_t* out_n, int32_t* cand_ids, int32_t* cand_n, void* stream);
+
 /// The K highest finite scores of one token (ties to the lower row), row ids ascending, `out` padded with -1 to out_ld.
 /// `n` rows are the buffer's capacity and pos[0] says how many are visible, as for the indexer. With `workspace`
 /// (top_rows_workspace_bytes) the rows are read over many blocks; without it over one, as the prompt path does.

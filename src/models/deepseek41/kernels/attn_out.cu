@@ -39,29 +39,40 @@ size_t attn_out_scratch_bytes(int n_tokens) {
 size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnOutWidth; }
 
 void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-                 float* out, void* stream) {
+                 float* out, void* stream, void* packed_scratch) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
-    // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8
-    bool grouped = true;
-    const int step = w.wo_a_type == 46 ? n_tokens : kAttnMaxTokens;
-    const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-    for (int t0 = 0; grouped && t0 < n_tokens; t0 += step)
-        grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) attn_q8 + (size_t) t0 * tile_q8,
-                               oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(step, n_tokens - t0), stream);
-    if (!grouped) {
-        const size_t col_q8 = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
-        const size_t group_w = kernels::native_mmvq_weight_bytes(w.wo_a_type, kAttnGroupIn, kAttnOutRank);
-        for (int t = 0; t < n_tokens; ++t) {
-            for (int g = 0; g < kAttnGroups; ++g) {
-                kernels::native_mmvq(w.wo_a_type, (const char*) w.wo_a + (size_t) g * group_w,
-                                     (const char*) attn_q8 + (size_t) (t * kAttnGroups + g) * col_q8,
-                                     oa_scratch + (size_t) t * kAttnOutWidth + (size_t) g * kAttnOutRank, kAttnGroupIn,
-                                     kAttnOutRank, 1, stream);
+    if (w.wo_a_type == 46 && packed_scratch && n_tokens >= 6) {
+        kernels::native_mxfp8_pack_act_grouped(attn_q8, packed_scratch, kAttnGroupIn, kAttnGroups, n_tokens, stream);
+        kernels::native_mxfp8_mmvq_grouped_packed(w.wo_a, packed_scratch, oa_scratch, kAttnGroupIn, kAttnOutRank,
+                                                  kAttnGroups, n_tokens, stream);
+    } else {
+        // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8
+        bool grouped = true;
+        const int step = w.wo_a_type == 46 ? n_tokens : kAttnMaxTokens;
+        const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
+        for (int t0 = 0; grouped && t0 < n_tokens; t0 += step)
+            grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) attn_q8 + (size_t) t0 * tile_q8,
+                                   oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(step, n_tokens - t0), stream);
+        if (!grouped) {
+            const size_t col_q8 = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
+            const size_t group_w = kernels::native_mmvq_weight_bytes(w.wo_a_type, kAttnGroupIn, kAttnOutRank);
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int g = 0; g < kAttnGroups; ++g) {
+                    kernels::native_mmvq(w.wo_a_type, (const char*) w.wo_a + (size_t) g * group_w,
+                                         (const char*) attn_q8 + (size_t) (t * kAttnGroups + g) * col_q8,
+                                         oa_scratch + (size_t) t * kAttnOutWidth + (size_t) g * kAttnOutRank,
+                                         kAttnGroupIn, kAttnOutRank, 1, stream);
+                }
             }
         }
     }
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
-    kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    if (w.wo_b_type == 46 && packed_scratch && n_tokens >= 6) {
+        kernels::native_mxfp8_pack_act(xq_scratch, packed_scratch, kAttnOutWidth, n_tokens, stream);
+        kernels::native_mxfp8_mmvq_packed(w.wo_b, packed_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    } else {
+        kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    }
 }
 
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,

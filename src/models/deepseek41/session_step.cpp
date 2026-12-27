@@ -507,8 +507,12 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
         if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
-            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
-                               st);
+            if (head->type == 30)
+                kernels::bf16_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
+                                    st);
+            else
+                kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
+                                   st);
             head_vstate_.record(true, T);
         } else {
             dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
@@ -517,30 +521,74 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     if (T > 1) {
+        bool fast_used = false;
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0)
                 DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
-            kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            if (history_len_ == 0 && kernels::try_sample_wide_fast(logits_, T, g_.n_vocab, sampling_, am_dev_, st)) {
+                fast_used = true;
+            } else {
+                kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            }
         } else {
             argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
         }
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
+        if (fast_used) {
+            bool any_fb = false;
+            for (int t = 0; t < T; ++t) {
+                if (h_next_[t] >= 0) continue;
+                kernels::SamplerParams rp = sampling_;
+                rp.counter = sampling_.counter + (uint64_t) t;
+                if (t < sampling_.n_drawn) {
+                    rp.n_drawn = 1;
+                    rp.drafts = d_drawn_->ids + t;
+                    rp.q_ids = d_drawn_->q_ids + (size_t) t * kDsparkQMax;
+                    rp.q_p = d_drawn_->q_p + (size_t) t * kDsparkQMax;
+                } else {
+                    rp.n_drawn = 0;
+                    rp.drafts = nullptr;
+                    rp.q_ids = nullptr;
+                    rp.q_p = nullptr;
+                    rp.q_n = 0;
+                }
+                kernels::sample_tokens(logits_ + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, rp, am_dev_ + t, st);
+                DS_CUDA(cudaMemcpyAsync(h_next_ + t, am_dev_ + t, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                any_fb = true;
+            }
+            if (any_fb) DS_CUDA(core::window_sync::host_sync(stream_));
+        }
         std::copy(h_next_, h_next_ + T, next);
         return true;
     }
     if (next) {
-        if (draw_kernel_)
-            kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-        else
+        bool fast_used = false;
+        if (draw_kernel_) {
+            if (history_len_ == 0 && kernels::try_sample_wide_fast(logits_, 1, g_.n_vocab, sampling_, am_dev_, st)) {
+                fast_used = true;
+            } else {
+                kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            }
+        } else {
             argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
+        }
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        if (logits_out)
+            DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        DS_CUDA(core::window_sync::host_sync(stream_));
+        if (fast_used && *h_next_ < 0) {
+            kernels::sample_tokens(logits_, 1, g_.n_vocab, nullptr, 0, sampling_, am_dev_, st);
+            DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            DS_CUDA(core::window_sync::host_sync(stream_));
+        }
+        *next = *h_next_;
+        return true;
     }
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     DS_CUDA(core::window_sync::host_sync(stream_));
-    if (next) *next = *h_next_;
     return true;
 }
 

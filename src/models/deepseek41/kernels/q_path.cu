@@ -80,23 +80,32 @@ void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1
                         w.rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
 }
 
-void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
+void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream,
+              const void* x_packed) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
-    kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
+    if (w.wq_a_type == 46 && x_packed)
+        kernels::native_mxfp8_mmvq_packed(w.wq_a, x_packed, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
+    else
+        kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
     q_latent_norm(w, n_tokens, qr, qr_q8_1, stream);
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
-             float* q, void* stream) {
+             float* q, void* stream, void* qr_packed) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads: n_tokens");
-    kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    if (w.wq_b_type == 46 && qr_packed && n_tokens >= 6) {
+        kernels::native_mxfp8_pack_act(qr_q8_1, qr_packed, kAttnQRank, n_tokens, stream);
+        kernels::native_mxfp8_mmvq_packed(w.wq_b, qr_packed, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    } else {
+        kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    }
     rope_rows(q, n_tokens * kAttnHeads, kAttnHeadDim, kAttnHeads, pos, rope, false, stream);
 }
 
 void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope,
-            void* qr_q8_1, float* qr, float* q, void* stream) {
-    q_latent(x_q8_1, w, n_tokens, qr, qr_q8_1, stream);
-    q_heads(w, n_tokens, pos, rope, qr_q8_1, q, stream);
+            void* qr_q8_1, float* qr, float* q, void* stream, const void* x_packed, void* qr_packed) {
+    q_latent(x_q8_1, w, n_tokens, qr, qr_q8_1, stream, x_packed);
+    q_heads(w, n_tokens, pos, rope, qr_q8_1, q, stream, qr_packed);
 }
 
 }  // namespace basalt::models::deepseek41

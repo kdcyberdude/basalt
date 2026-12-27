@@ -74,15 +74,17 @@ struct QPathWeights {
 size_t q_path_scratch_bytes(int n_tokens);
 
 /// qr = rms_norm(wq_a . x) * q_norm; q = rope(wq_b . qr). `qr_q8_1` holds q_path_scratch_bytes; `pos` is the
-/// device array of the T absolute token positions.
+/// device array of the T absolute token positions. Optional `x_packed` / `qr_packed` enable packed MXFP8 MMVQ.
 void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope,
-            void* qr_q8_1, float* qr, float* q, void* stream);
+            void* qr_q8_1, float* qr, float* q, void* stream, const void* x_packed = nullptr,
+            void* qr_packed = nullptr);
 /// The two halves of q_path: the normed latent qr and its q8_1 rows, then the heads q from them.
-void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
+void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream,
+              const void* x_packed = nullptr);
 /// q_latent behind its product: qr's norm in place, and its q8_1 rows.
 void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
-             float* q, void* stream);
+             float* q, void* stream, void* qr_packed = nullptr);
 
 // ---- sparse MQA -------------------------------------------------------------------------------------------------
 
@@ -173,7 +175,9 @@ size_t attn_out_scratch_floats(int n_tokens);
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
 /// Same as attn_out when `attn_q8` already holds the Q8_1 rows of `attn` (may alias `xq_scratch`).
+/// Optional 16-byte-aligned `packed_scratch` (>= native_mxfp8_packed_grouped_bytes(4096, 8, n_tokens)) enables
+/// bitwise-exact packed MXFP8 MMVQ for wo_a and wo_b when n_tokens >= 6.
 void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-                 float* out, void* stream);
+                 float* out, void* stream, void* packed_scratch = nullptr);
 
 }  // namespace basalt::models::deepseek41
