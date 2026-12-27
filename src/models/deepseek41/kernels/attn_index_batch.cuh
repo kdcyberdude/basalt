@@ -308,15 +308,32 @@ void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* i
     idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
 }
 
+template <int kTok>
+void launch_idx_score_fp16_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos,
+                              int n_tokens, const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    constexpr size_t kSmem = fp16_tc_smem_bytes<kTok>();
+    static_assert(kSmem <= 49152, "FP16 indexer smem fits in default 48 KB dynamic shared memory");
+    idx_score_fp16_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+}
+
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                    float w_scale, float* scores, cudaStream_t s) {
     const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
-    const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
-    const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
-    const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
-    idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-        iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
-    check_launch("idx_score_l2_tc");
+    if (a.format == CacheFormat::Fp8) {
+        const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
+        const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
+        const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
+        idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+            iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
+        check_launch("idx_score_l2_tc");
+    } else {
+        const int n_tiles = (max_cand + kFp16Rows - 1) / kFp16Rows;
+        const int target = std::max(kL2Blocks, (4 * device_sms()) / n_tokens);
+        const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
+        idx_score_l2_fp16_tc_kernel<<<g, kL2Threads, kL2Fp16Smem, s>>>(
+            iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
+        check_launch("idx_score_l2_fp16_tc");
+    }
     topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
         scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
     check_launch("idx_topk_l2");
