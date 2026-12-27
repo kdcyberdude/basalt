@@ -131,8 +131,9 @@ void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
 
 void BASALT_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
                                                  int nt, float* const* out, int r0, int r1) {
-    for (int t0 = 0; t0 < nt; t0 += MAXT) {
-        const int k = nt - t0 < MAXT ? nt - t0 : MAXT;
+    constexpr int kQ2MaxT = 8;
+    for (int t0 = 0; t0 < nt; t0 += kQ2MaxT) {
+        const int k = nt - t0 < kQ2MaxT ? nt - t0 : kQ2MaxT;
         switch (k) {
             case 1: rows<1>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
             case 2: rows<2>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;

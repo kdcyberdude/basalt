@@ -38,7 +38,7 @@ struct E8M0HalfLut {
 constexpr E8M0HalfLut kE8m0Lut{};
 
 constexpr int kMaxN = 16384;
-constexpr int kMaxT = 8;
+constexpr int kMaxT = 16;
 
 // Pre-packed Q8_0 pair for 64 values (2 block_q8_0) per token: low 256 bits = block 2*ip, high 256 bits = 2*ip + 1.
 struct alignas(64) TokPair512 {
@@ -139,12 +139,27 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     const int npairs = n / (2 * QK_MXFP4);
     TokPair512* tb = tok_buf();
     prep_tokens<NT>(y, npairs, tb);
-    float res[2][kMaxT];
-    for (int r = r0; r < r1; ++r) {
-        const block_mxfp4* w[2] = {(const block_mxfp4*) (blob + (size_t) r * gu_row),
-                                   (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row)};
-        rows_dot<2, NT>(w, npairs, tb, res);
-        for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res[0][t], res[1][t]);
+    if constexpr (NT <= 8) {
+        float res[2][kMaxT];
+        for (int r = r0; r < r1; ++r) {
+            const block_mxfp4* w[2] = {(const block_mxfp4*) (blob + (size_t) r * gu_row),
+                                       (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row)};
+            rows_dot<2, NT>(w, npairs, tb, res);
+            for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res[0][t], res[1][t]);
+        }
+    } else {
+        // R=1 x NT<=16 keeps all <=16 accumulators in ZMM registers with zero spills while reading each weight row ONCE.
+        float g_res[1][kMaxT], u_res[1][kMaxT];
+        for (int r = r0; r < r1; ++r) {
+            const int rn = r + 1 < r1 ? r + 1 : r;
+            const block_mxfp4* wg[1] = {(const block_mxfp4*) (blob + (size_t) r * gu_row)};
+            const block_mxfp4* pfg[1] = {(const block_mxfp4*) (blob + (size_t) rn * gu_row)};
+            const block_mxfp4* wu[1] = {(const block_mxfp4*) (blob + up_off + (size_t) r * gu_row)};
+            const block_mxfp4* pfu[1] = {(const block_mxfp4*) (blob + up_off + (size_t) rn * gu_row)};
+            rows_dot<1, NT, true>(wg, npairs, tb, g_res, pfg);
+            rows_dot<1, NT, true>(wu, npairs, tb, u_res, pfu);
+            for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, g_res[0][t], u_res[0][t]);
+        }
     }
 }
 
@@ -155,8 +170,8 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const int npairs = n / (2 * QK_MXFP4);
     TokPair512* tb = tok_buf();
     prep_tokens<NT>(y, npairs, tb);
-    // R rows a pass (4 for up to 4 tokens, else 2), the next pass's rows prefetched (the last pass's re-touch its own)
-    constexpr int R = NT <= 4 ? 4 : 2;
+    // R rows a pass (4 for <=4 tokens, 2 for 5..8, 1 for 9..16), keeping R * NT <= 16 ZMM accumulators.
+    constexpr int R = NT <= 4 ? 4 : (NT <= 8 ? 2 : 1);
     const auto row = [&](int i) { return (const block_mxfp4*) (w0 + (size_t) i * row_bytes); };
     float res[R][kMaxT];
     int r = r0;
@@ -171,12 +186,14 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
         for (int t = 0; t < NT; ++t)
             for (int k = 0; k < R; ++k) out[t][r + k] = res[k][t];
     }
-    for (; r + 2 <= r1; r += 2) {
-        const block_mxfp4* w[2] = {row(r), row(r + 1)};
-        rows_dot<2, NT>(w, npairs, tb, res);
-        for (int t = 0; t < NT; ++t) {
-            out[t][r] = res[0][t];
-            out[t][r + 1] = res[1][t];
+    if constexpr (R > 2) {
+        for (; r + 2 <= r1; r += 2) {
+            const block_mxfp4* w[2] = {row(r), row(r + 1)};
+            rows_dot<2, NT>(w, npairs, tb, res);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = res[0][t];
+                out[t][r + 1] = res[1][t];
+            }
         }
     }
     if (r < r1) {
@@ -450,7 +467,15 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
             case 5: gu_rows<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
             case 6: gu_rows<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
             case 7: gu_rows<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            default: gu_rows<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 8: gu_rows<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 9: gu_rows<9>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 10: gu_rows<10>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 11: gu_rows<11>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 12: gu_rows<12>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 13: gu_rows<13>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 14: gu_rows<14>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            case 15: gu_rows<15>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+            default: gu_rows<16>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
         }
     }
 }
@@ -470,7 +495,15 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
             case 5: down_rows<5>(w, row_bytes, n, a, o, r0, r1); break;
             case 6: down_rows<6>(w, row_bytes, n, a, o, r0, r1); break;
             case 7: down_rows<7>(w, row_bytes, n, a, o, r0, r1); break;
-            default: down_rows<8>(w, row_bytes, n, a, o, r0, r1); break;
+            case 8: down_rows<8>(w, row_bytes, n, a, o, r0, r1); break;
+            case 9: down_rows<9>(w, row_bytes, n, a, o, r0, r1); break;
+            case 10: down_rows<10>(w, row_bytes, n, a, o, r0, r1); break;
+            case 11: down_rows<11>(w, row_bytes, n, a, o, r0, r1); break;
+            case 12: down_rows<12>(w, row_bytes, n, a, o, r0, r1); break;
+            case 13: down_rows<13>(w, row_bytes, n, a, o, r0, r1); break;
+            case 14: down_rows<14>(w, row_bytes, n, a, o, r0, r1); break;
+            case 15: down_rows<15>(w, row_bytes, n, a, o, r0, r1); break;
+            default: down_rows<16>(w, row_bytes, n, a, o, r0, r1); break;
         }
     }
 }
