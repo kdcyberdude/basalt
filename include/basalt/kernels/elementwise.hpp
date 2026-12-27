@@ -119,6 +119,11 @@ void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t col
 /// `count` (device), only r < *count: n is then the most there can be.
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count = nullptr);
+/// Fused `scatter_rows_f32` + `signal_word_if_nonzero`: after all `n` blocks complete their scatter writes and a
+/// system-scope memory fence, the last block resets `*done_cnt` to 0 and (if `*sig_val != 0`) stores `*sig_val` to
+/// `*sig_dst` with system-scope release ordering. Graph-safe across repeated launches.
+void scatter_rows_f32_signal(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
+                             const int32_t* count, uint32_t* done_cnt, uint32_t* sig_dst, const uint32_t* sig_val);
 /// When `*val_ptr != 0` (device word), flushes prior writes to system scope and writes `*val_ptr` to `*dst` with
 /// system-scope release ordering so another GPU's `wait_word(dst, ...)` observes every prior scatter without a host
 /// round-trip.  When `*val_ptr == 0`, leaves `*dst` untouched.

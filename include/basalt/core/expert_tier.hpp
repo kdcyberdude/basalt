@@ -453,6 +453,12 @@ public:
     /// The split of every layer's second-card homes over the cards (empty without one: blocks of layers).
     const core::policy::PeerSplit& peer_split() const { return split_; }
     bool has_peer_moves() const { return !peer_moves_.empty(); }
+    /// True when `pump(layer, 0)` will issue or land a peer move on peer card `card`.
+    bool has_peer_move_on(int card, int layer) const {
+        for (const PeerMove& m : peer_moves_)
+            if (m.card == card && m.layer == layer) return true;
+        return false;
+    }
     /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;

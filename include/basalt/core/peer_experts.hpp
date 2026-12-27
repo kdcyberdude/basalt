@@ -295,6 +295,7 @@ private:
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
     float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
     uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
+    uint32_t* d_scatter_done_ = nullptr;              ///< device atomic block counter for fused scatter+signal
     int p2p_device_ = -1;
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card

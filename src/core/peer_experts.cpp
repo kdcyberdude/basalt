@@ -62,6 +62,7 @@ void PeerExperts::close() {
         if (d_meta_) cudaFree(d_meta_);
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
+        if (d_scatter_done_) cudaFree(d_scatter_done_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
@@ -103,6 +104,7 @@ void PeerExperts::close() {
     rows_map_ = nullptr;
     p2p_rows_ = nullptr;
     p2p_join_ = nullptr;
+    d_scatter_done_ = nullptr;
     p2p_device_ = -1;
     meta_map_ = nullptr;
     x_host_ = nullptr;
@@ -247,7 +249,9 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
-        ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
+        ck(cudaMalloc(&d_scratch_, scratch), "scratch", err) &&
+        ck(cudaMalloc((void**) &d_scatter_done_, sizeof(uint32_t)), "scatter counter", err) &&
+        ck(cudaMemset(d_scatter_done_, 0, sizeof(uint32_t)), "scatter counter zero", err);
     if (!ok) {
         close();
         return false;
@@ -268,12 +272,18 @@ bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* d
     On on(device_);
     std::string e;
     if (queued_ && !idle(e)) return false;
-    // Preload the scatter and signal kernels on this device before any share waits behind go_map_.
+    // Preload the fused scatter+signal (and standalone signal for fetched/STQ) kernels before any share waits behind go_map_.
     const int32_t* none = (const int32_t*) (go_map_ + 8);
     const Meta dm(d_meta_, 1);
-    basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none);
-    if (dst_join != nullptr) {
+    if (dst_join != nullptr && d_scatter_done_ != nullptr) {
+        basalt::kernels::scatter_rows_f32_signal(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none,
+                                                 d_scatter_done_, dst_join, (const uint32_t*) none);
         basalt::kernels::signal_word_if_nonzero(dst_join, (const uint32_t*) none, stream_);
+    } else {
+        basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none);
+        if (dst_join != nullptr) {
+            basalt::kernels::signal_word_if_nonzero(dst_join, (const uint32_t*) none, stream_);
+        }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         (void) cudaGetLastError();

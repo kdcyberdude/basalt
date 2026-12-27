@@ -34,9 +34,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         (void) cudaStreamQuery(st);
         if (tier_->has_peer_moves()) {
             if (split_peers) {
-                for (const auto& p : tier_->peers())
+                for (int c = 0; c < n_peers; ++c) {
+                    if (!tier_->has_peer_move_on(c, tl)) continue;
+                    core::PeerExperts* p = tier_->peers()[(size_t) c].get();
                     if (p && !p->prepare_for_copy_pump(err)) return false;
-            } else if (!single_peer->prepare_for_copy_pump(err)) {
+                }
+            } else if (tier_->has_peer_move_on(tier_->peer_card_index(tl), tl) &&
+                       !single_peer->prepare_for_copy_pump(err)) {
                 return false;
             }
         }
@@ -487,9 +491,13 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         (void) cudaStreamQuery(st);
         if (tier_->has_peer_moves()) {
             if (split_peers) {
-                for (const auto& p : tier_->peers())
+                for (int c = 0; c < n_peers; ++c) {
+                    if (!tier_->has_peer_move_on(c, tl)) continue;
+                    core::PeerExperts* p = tier_->peers()[(size_t) c].get();
                     if (p && !p->prepare_for_copy_pump(err)) return false;
-            } else if (!single_peer->prepare_for_copy_pump(err)) {
+                }
+            } else if (tier_->has_peer_move_on(tier_->peer_card_index(tl), tl) &&
+                       !single_peer->prepare_for_copy_pump(err)) {
                 return false;
             }
         }

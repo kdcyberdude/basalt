@@ -36,7 +36,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {};
         }
         {
-            if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+            if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
             if (!kept && plan_tokens >= kLendTierTokens) {
                 const uint64_t kv_need = m_.context() > 0
@@ -447,7 +447,7 @@ bool Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return t && t->keeping_for_prompt();
-    short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
+    short_prompt_ = n_tokens <= prefillp::kShortChunk;   // 1025..2048-token prompts run in one 2048-token chunk instead of two DDR5 sweeps
     if (short_prompt_) return false;
     // Leave room for the original chunk size and KV growth. A failed fit can still release the whole extension.
     if (!split_ && t->can_keep_for_prompt()) {

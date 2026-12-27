@@ -371,9 +371,14 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::native_expert_grouped(L, dm.ptr, none, none, dm.dst, dm.tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, 1, n_embd_, s, none);
-        if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
-            basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) none, s);
+        if (p2p_rows_ != nullptr && p2p_join_ != nullptr && d_scatter_done_ != nullptr) {
+            basalt::kernels::scatter_rows_f32_signal(d_out_, p2p_rows_, dm.out_row, 1, n_embd_, s, none,
+                                                     d_scatter_done_, p2p_join_, (const uint32_t*) none);
+        } else {
+            basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, 1, n_embd_, s, none);
+            if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
+                basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) none, s);
+            }
         }
         loaded_.push_back(L);
     }
@@ -408,10 +413,15 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                                                    d_out_, s, eff_groups);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, p2p_out ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
-                                          dm.count + 1);
-        if (p2p_sig) {
-            basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+        if (p2p_sig && d_scatter_done_ != nullptr) {
+            basalt::kernels::scatter_rows_f32_signal(d_out_, p2p_rows_, dm.out_row, cap, n_embd_, s, dm.count + 1,
+                                                     d_scatter_done_, p2p_join_, (const uint32_t*) (dm.count + 2));
+        } else {
+            basalt::kernels::scatter_rows_f32(d_out_, p2p_out ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
+                                              dm.count + 1);
+            if (p2p_sig) {
+                basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+            }
         }
     };
     cudaGraphExec_t exec = nullptr;

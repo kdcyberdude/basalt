@@ -337,6 +337,21 @@ __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst,
                                     int64_t w4, const int32_t* __restrict__ count) {
     scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
 }
+__global__ void scatter_rows_signal_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
+                                           int64_t w4, const int32_t* __restrict__ count, uint32_t* done_cnt,
+                                           uint32_t* sig_dst, const uint32_t* __restrict__ sig_val) {
+    scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const unsigned arrived = atomicAdd(done_cnt, 1u) + 1u;
+        if (arrived == gridDim.x) {
+            *done_cnt = 0u;
+            const uint32_t val = *sig_val;
+            if (val != 0u) doorbell_store_release(sig_dst, val);
+        }
+    }
+}
 __global__ void signal_word_if_nonzero_kernel(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
     signal_word_if_nonzero_stage(dst, val_ptr);
 }
@@ -351,6 +366,23 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
     check_launch("scatter_rows_f32");
+}
+void scatter_rows_f32_signal(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
+                             const int32_t* count, uint32_t* done_cnt, uint32_t* sig_dst, const uint32_t* sig_val) {
+    if (n <= 0) return;
+    if (done_cnt == nullptr || sig_dst == nullptr || sig_val == nullptr) {
+        scatter_rows_f32(src, dst, rows, n, width, stream, count);
+        if (sig_dst != nullptr && sig_val != nullptr) signal_word_if_nonzero(sig_dst, sig_val, stream);
+        return;
+    }
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0 ||
+        ((uintptr_t) done_cnt & 3) != 0 || ((uintptr_t) sig_dst & 3) != 0 || ((uintptr_t) sig_val & 3) != 0) {
+        basalt::log::error("basalt", "scatter_rows_f32_signal: alignment/width precondition failed");
+        std::exit(1);
+    }
+    scatter_rows_signal_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) src, (float4*) dst, rows, width / 4, count, done_cnt, sig_dst, sig_val);
+    check_launch("scatter_rows_f32_signal");
 }
 void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
     if (dst == nullptr || val_ptr == nullptr) return;
