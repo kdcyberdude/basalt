@@ -58,13 +58,15 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)) ||
-        free_places_[(size_t) layer].empty())
+    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)))
         return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
     if (slot < 0) return false;
+    const int32_t out_e = peer_owner_[(size_t) slot];
+    const bool out_shadowed = out_e >= 0 && pinned(layer, out_e);
+    if (!out_shadowed && free_places_[(size_t) layer].empty()) return false;
     uint64_t on_main = ~0ull;
     const uint64_t need = blob_bytes_at(layer, e);
     const int32_t main_slot = oldest_slot(layer, /*homes_too=*/true, on_main, need);
@@ -80,24 +82,37 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const size_t base = (size_t) layer * n_expert_;
     if (s_.admit_margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
         return false;
-    const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
-    const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : s_.layers[(size_t) layer].blob_bytes;
-    const int32_t place = take_place(layer, out_bytes);
-    if (place < 0) return false;   // nowhere for the peer's home to go: it stays
+    uint64_t out_bytes = 0;
+    int32_t place = -1;
+    uint8_t* to = nullptr;
+    bool release_in = false;
+    if (!out_shadowed) {
+        out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : s_.layers[(size_t) layer].blob_bytes;
+        // Retain m.in's RAM copy as a read-only shadow while spare shadow places remain (> 1 free);
+        // fall back to classic swap (release_in = true) only when consuming the last reserved swap slot.
+        release_in = free_places_[(size_t) layer].size() <= 1;
+        place = take_place(layer, out_bytes);
+        if (place < 0) return false;   // nowhere for the peer's home to go: it stays
+        to = place_ptr(layer, place);
+    }
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, e, out_e, local, place, place_ptr(layer, place), src, in_bytes, out_bytes});
-    peer_moves_.back().card = peer_card_of(layer, rank);
+    PeerMove mv{layer, e, out_e, local, place, to, src, in_bytes, out_bytes};
+    mv.card = peer_card_of(layer, rank);
+    mv.release_in = release_in;
+    peer_moves_.push_back(mv);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
+    if (out_shadowed) ++peer_shadow_hits_;
+    else ++peer_d2h_evicts_;
     return true;
 }
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
-    if (lead_on_ || has_per_expert(layer) || !cuda_pinned(layer) || free_places_[(size_t) layer].empty()) return;
+    if (lead_on_ || has_per_expert(layer) || !cuda_pinned(layer)) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
     if (obs < 8u || (obs & 3u) != 0u) return;
     double main_gbps = 0.0, peer_gbps = 0.0;
@@ -122,16 +137,31 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
     if (slot < 0 || (!looks_.empty() && best_looks > hot_looks)) return;
     const int32_t out_e = peer_owner_[(size_t) slot];
-    const int32_t place = take_place(layer, slot_stride);
+    const bool out_shadowed = out_e >= 0 && pinned(layer, out_e);
+    uint64_t out_bytes = 0;
+    int32_t place = -1;
+    uint8_t* to = nullptr;
+    bool release_in = false;
+    if (!out_shadowed) {
+        if (free_places_[(size_t) layer].empty()) return;
+        out_bytes = slot_stride;
+        release_in = free_places_[(size_t) layer].size() <= 1;
+        place = take_place(layer, slot_stride);
+        if (place < 0) return;
+        to = place_ptr(layer, place);
+    }
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, hot_m, out_e, local, place, place_ptr(layer, place), ram_ptr(layer, hot_m),
-                           slot_stride, slot_stride});
-    peer_moves_.back().card = peer_card_of(layer, rank);
+    PeerMove mv{layer, hot_m, out_e, local, place, to, ram_ptr(layer, hot_m), slot_stride, out_bytes};
+    mv.card = peer_card_of(layer, rank);
+    mv.release_in = release_in;
+    peer_moves_.push_back(mv);
     peer_owner_[(size_t) slot] = hot_m;
     ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
     ema_peer_[(size_t) layer] += 1.0f;
     ++promoted_;
+    if (out_shadowed) ++peer_shadow_hits_;
+    else ++peer_d2h_evicts_;
 }
 
 }  // namespace basalt::core

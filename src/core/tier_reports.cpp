@@ -87,6 +87,9 @@ void ExpertTier::report(const char* tag) const {
         if (peer && peer->ms_wait > 0)
             basalt::log::info(s_.area.c_str(), "TIER %s: host wait for peer GPU %d stream: %.1f ms", tag, peer->device(), peer->ms_wait);
     }
+    if (peer_shadow_hits_ > 0 || peer_d2h_evicts_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: peer moves: %lld zero-D2H shadow hits, %lld D2H evicts (shadow places/layer: %d)",
+                          tag, (long long) peer_shadow_hits_, (long long) peer_d2h_evicts_, shadow_places_);
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",

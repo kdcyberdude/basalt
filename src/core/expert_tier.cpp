@@ -586,6 +586,28 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                 if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
                     ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
     }
+    shadow_places_ = 0;
+    if (!peers_.empty() && homes_.peer > 0 && homes_.main == 0 && homes_.file == 0 &&
+        !p.any_per_expert && !lead_on_ && !split_stage() && !p.unified && !ram_given &&
+        p.one_each_ram > 0 && n_layers_ >= 8) {
+        // Reserve spare pinned RAM places (leaving >= max(24 GiB, 1/8 usable) free for OS/KV cache)
+        // as write-once peer shadows so promoted experts keep their RAM copy and re-evictions need 0 B D2H.
+        const uint64_t own_ram = (uint64_t) (homes_.ram + 1) * p.one_each_ram;
+        const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
+        const uint64_t keep_free = std::max<uint64_t>(24ull << 30, usable / 8);
+        if (room > own_ram + keep_free) {
+            const uint64_t extra_bytes = room - own_ram - keep_free;
+            const int fit = (int) std::min<uint64_t>((uint64_t) homes_.peer, extra_bytes / p.one_each_ram);
+            if (fit > 0) {
+                shadow_places_ = fit;
+                const uint64_t add_bytes = (uint64_t) shadow_places_ * p.one_each_ram;
+                update_est_ram(est_ram_bytes + add_bytes);
+                basalt::log::info(s_.area.c_str(),
+                                  "RAM expert tier: +%d peer shadow places/layer (+%.1f GiB) for zero-D2H peer moves",
+                                  shadow_places_, (double) add_bytes / 1073741824.0);
+            }
+        }
+    }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);

@@ -25,7 +25,8 @@ uint64_t ExpertTier::held_bytes(int layer) const {
 
 uint64_t ExpertTier::ram_span(int layer) const {
     return exact_places(layer) ? place_off_[(size_t) layer].back()
-                               : s_.layers[(size_t) layer].blob_bytes * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
+                               : s_.layers[(size_t) layer].blob_bytes *
+                                     (uint64_t) (cover_ + (ram_moves() ? 1 + shadow_places_ : 0));
 }
 
 int32_t ExpertTier::free_place(int layer, uint64_t bytes) const {

@@ -48,9 +48,11 @@ void ExpertTier::apply(const PeerMove& m) {
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
-    ram_idx_[base + m.out] = m.place;
-    free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
-    ram_idx_[base + m.in] = -1;
+    if (m.place >= 0) ram_idx_[base + m.out] = m.place;
+    if (m.release_in && ram_idx_[base + m.in] >= 0) {
+        free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
+        ram_idx_[base + m.in] = -1;
+    }
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
     if (ms >= 0) {
@@ -252,7 +254,8 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 
 bool ExpertTier::retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream) {
     const size_t base = (size_t) layer * n_expert_;
-    if (frozen() || homes_.main || tier_failed_ || !pinned(layer, e) || res_[base + e] >= 0) return true;
+    if (frozen() || homes_.main || tier_failed_ || !pinned(layer, e) || res_[base + e] >= 0 ||
+        (!lead_on_ && peer_blob(layer, e) != nullptr)) return true;
     const uint64_t bytes = blob_bytes_at(layer, e);
     const int64_t lo = base_lo_[(size_t) layer];
     for (int64_t s = lo + live_n(layer); s-- > lo;) {
