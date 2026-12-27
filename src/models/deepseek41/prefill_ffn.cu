@@ -104,6 +104,36 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
     h[i] = __half_as_ushort(__float2half_rn(v));
 }
 
+__device__ __forceinline__ float d_ue8m0_to_fp32(uint8_t x) {
+    if (x == 0xFFu) return 0.0f;
+    const uint32_t bits = x == 0u ? 0x00400000u : ((uint32_t) x << 23);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float d_e4m3_to_fp32(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 0x7;
+    if (e == 15 && m == 7) return 0.0f;
+    float v;
+    if (e == 0) {
+        v = (float) m * (1.0f / 512.0f);
+    } else {
+        const float base = 1.0f + (float) m * 0.125f;
+        const int exp = e - 7;
+        v = exp >= 0 ? base * (float) (1 << exp) : base / (float) (1 << (-exp));
+    }
+    return (b & 0x80u) ? -v : v;
+}
+
+__global__ void k_dequant_engram_mxfp8_f32(const uint8_t* __restrict__ raw, int64_t n_blocks, float* __restrict__ dst) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = tid >> 5;
+    if (blk >= n_blocks) return;
+    const int lane = (int) (tid & 31);
+    const uint8_t* bp = raw + blk * 33;
+    const float sc = d_ue8m0_to_fp32(bp[0]);
+    dst[tid] = d_e4m3_to_fp32(bp[1 + lane]) * sc;
+}
+
 }  // namespace
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
@@ -145,6 +175,12 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
     const int64_t n = rows * n_ff;
     if (n <= 0) return;
     k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
+}
+
+void dequant_engram_mxfp8_f32(const uint8_t* raw, int64_t n_blocks, float* dst, void* stream) {
+    if (n_blocks <= 0) return;
+    const int64_t total = n_blocks * 32;
+    k_dequant_engram_mxfp8_f32<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n_blocks, dst);
 }
 
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,

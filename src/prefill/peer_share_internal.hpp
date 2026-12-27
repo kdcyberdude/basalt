@@ -83,6 +83,7 @@ inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
 struct PeerShare::Impl {
     int main = -1, peer = -1;
     bool p2p_m2p = false;
+    bool p2p_p2m = false;
     Dims d;
     std::vector<void*> dev_peer, host;
     // main card

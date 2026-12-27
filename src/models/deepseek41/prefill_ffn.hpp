@@ -54,6 +54,10 @@ void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_
 /// (the layout exl3_dequant_gu_f16 produces). When limit <= 0, plain SwiGLU.
 void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
 
+/// Dequantizes `n_blocks` 33-byte MXFP8 Engram blocks ({uint8 e8m0, uint8 e4m3[32]}) into `n_blocks * 32` floats,
+/// bit-for-bit identical to CPU `dequantize_mxfp8_scaled`.
+void dequant_engram_mxfp8_f32(const uint8_t* raw, int64_t n_blocks, float* dst, void* stream);
+
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;

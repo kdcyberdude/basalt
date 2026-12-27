@@ -38,7 +38,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens) + m_.context_bytes());
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {

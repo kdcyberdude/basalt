@@ -554,6 +554,13 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
+        if (nr > 0 && en.type == kEngramMxfp8 && en.row_values == 256 && en.row_bytes == 264 &&
+            raw_bytes <= cd.stage_raw_bytes) {
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            dequant_engram_mxfp8_f32(cd.stage_raw, (int64_t) nr * 8, cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            return true;
+        }
         if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
             kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
             DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));

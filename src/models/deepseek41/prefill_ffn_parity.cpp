@@ -940,6 +940,23 @@ int main() {
                             ee.max_rel);
             }
             v.expect(engram_ok, "engram GPU iq_dequant_f32 matches engram_row_f32");
+            // MXFP8 Engram GPU dequant parity: bit-exact against CPU engram_row_f32
+            {
+                const size_t rb = engram_row_bytes(kEngramMxfp8, kECols);
+                std::vector<uint8_t> raw_h((size_t) kERows * rb);
+                std::mt19937 erng(777);
+                for (uint8_t& b : raw_h) b = (uint8_t) (erng() & 0xffu);
+                std::vector<float> cpu_f((size_t) kERows * kECols);
+                for (int r = 0; r < kERows; ++r)
+                    engram_row_f32(kEngramMxfp8, kECols, raw_h.data() + (size_t) r * rb, cpu_f.data() + (size_t) r * kECols);
+                Dev<uint8_t> draw(raw_h);
+                Dev<float> dgpu((size_t) kERows * kECols);
+                dequant_engram_mxfp8_f32(draw.p, (int64_t) kERows * (kECols / 32), dgpu.p, st);
+                check(cudaStreamSynchronize(st), "engram dequant_engram_mxfp8_f32");
+                const dstest::Err ee = dstest::compare(dgpu.down(), cpu_f);
+                std::printf("engram GPU MXFP8 dequant vs engram_row_f32: max abs %.2e max rel %.2e\n", ee.max_abs, ee.max_rel);
+                v.expect(ee.max_abs == 0.0, "engram GPU MXFP8 dequant is bit-exact against engram_row_f32");
+            }
         }
 
         dstest::bench_line("fused swiglu_clamped_quantize with tails, 16 rows", dstest::bench_stream_us([&](void* s) {
