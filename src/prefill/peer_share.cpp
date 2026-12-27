@@ -469,6 +469,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             }
             if (me == cudaSuccess) xq_src_peer->wait_act_reader((void*) m.ev_act_pull);
         }
+        m.act_pulled_last = pull_from_peer;
         if (me != cudaSuccess) {
             err = std::string("peer share: ") + cudaGetErrorString(me);
             return false;
@@ -667,16 +668,34 @@ void* PeerShare::done_event() const { return m_ ? (void*) m_->ev_end : nullptr; 
 bool PeerShare::p2p_active() const { return m_ && m_->p2p_m2p; }
 int PeerShare::peer_device() const { return m_ ? m_->peer : -1; }
 const void* PeerShare::peer_act_ptr() const { return m_ ? m_->d_act : nullptr; }
-void* PeerShare::peer_act_ready_event() const { return m_ ? (void*) m_->ev_xq : nullptr; }
+void* PeerShare::peer_act_ready_event() const {
+    if (!m_) return nullptr;
+    return m_->act_pulled_last ? (void*) m_->ev_act_pull : (void*) m_->ev_xq;
+}
 void PeerShare::wait_act_reader(void* ev) {
     if (!m_ || !ev) return;
-    const core::OnDevice od(m_->main);
-    (void) cudaStreamWaitEvent(m_->s_main, (cudaEvent_t) ev, 0);
+    {
+        const core::OnDevice od(m_->main);
+        (void) cudaStreamWaitEvent(m_->s_main, (cudaEvent_t) ev, 0);
+    }
+    if (m_->s_act) {
+        const core::OnDevice op(m_->peer);
+        (void) cudaStreamWaitEvent(m_->s_act, (cudaEvent_t) ev, 0);
+    }
+}
+void PeerShare::wait_stage(void* ev) {
+    if (!m_ || !ev) return;
+    Impl* w = m_.get();
+    w->post([w, ev] {
+        const core::OnDevice op(w->peer);
+        w->note_err(cudaStreamWaitEvent(w->s_stage, (cudaEvent_t) ev, 0));
+    });
 }
 float* PeerShare::peer_acc_ptr() const { return m_ ? m_->d_acc : nullptr; }
 void* PeerShare::peer_acc_ready_event() const { return m_ ? (void*) m_->ev_done[0] : nullptr; }
 void* PeerShare::peer_acc_consumed_event() const { return m_ ? (void*) m_->ev_acc_out : nullptr; }
 void* PeerShare::peer_out_stream() const { return m_ ? (void*) m_->s_out : nullptr; }
+void* PeerShare::peer_act_stream() const { return m_ ? (void*) m_->s_act : nullptr; }
 bool PeerShare::drain_submit(std::string& err) {
     m_->drain();
     if (m_->err != cudaSuccess) {

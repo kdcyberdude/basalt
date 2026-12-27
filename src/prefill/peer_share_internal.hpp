@@ -25,7 +25,7 @@ namespace peer_share_detail {
 // them to the peer or host: a kernel writing to mapped host memory would hold the main card's SMs for the whole transfer.
 constexpr int64_t kQuantRows = 2048;
 // Cap on total RAM experts pre-staged across dynamic staging buffers (enough to hide pre-route attention).
-constexpr int kMaxDynamicStageExperts = 36;
+constexpr int kMaxDynamicStageExperts = 48;
 
 inline int64_t max_launches(const PeerShare::Dims& d) {
     // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
@@ -92,6 +92,7 @@ struct PeerShare::Impl {
     // second card
     cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr, s_act = nullptr;
     cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr, ev_act_pull = nullptr;
+    bool act_pulled_last = false;
     cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
     cudaEvent_t ev_staged[kMaxStageBufs] = {}, ev_free[kMaxStageBufs] = {};
     uint8_t* stage[kMaxStageBufs] = {};

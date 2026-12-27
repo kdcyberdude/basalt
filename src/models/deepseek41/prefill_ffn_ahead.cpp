@@ -124,8 +124,22 @@ bool PrefillFfnImpl::start_peer(int il, int card, int T, const float* x, const f
     return true;
 }
 
+bool PrefillFfnImpl::wants_ahead(int T) const {
+    if ((int64_t) T * (int64_t) g_.n_used >= prefillp::kAheadPairs) return true;
+    // Medium chunks beyond kShortPrompt (e.g. 2K..6K tokens where the Prefill workspace is temporary and GPU 0
+    // already lent its cache slots) benefit strongly from routed_ahead's cross-layer pre-staging and P2P ring-reduce
+    // when free VRAM comfortably holds ahead_pool_.
+    if (T > prefillp::kShortPrompt && has_share()) {
+        if (ahead_ready_) return true;
+        size_t free_b = 0, total_b = 0;
+        const size_t need = slot_ * kAheadBlobs + (size_t) cap_ * (size_t) g_.n_used * 4 + (1ull << 30);
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= need) return true;
+    }
+    return false;
+}
+
 bool PrefillFfnImpl::can_tree_reduce(const std::vector<int>& peers, int T) const {
-    if (peers.size() < 2 || T < 4096) return false;
+    if (peers.size() < 2 || T < 1024) return false;
     for (int c : peers) {
         const prefill::PeerShare* sh = share_at(c);
         if (!sh || !sh->p2p_active() || !sh->can_reduce(T)) return false;
@@ -134,6 +148,7 @@ bool PrefillFfnImpl::can_tree_reduce(const std::vector<int>& peers, int T) const
     if (!core::can_access_peer(root->peer_device(), device_)) return false;
     for (size_t i = 0; i < peers.size(); ++i) {
         const int di = share_at(peers[i])->peer_device();
+        if (!core::can_access_peer(di, device_)) return false;
         for (size_t j = i + 1; j < peers.size(); ++j) {
             const int dj = share_at(peers[j])->peer_device();
             if (!core::can_access_peer(di, dj) || !core::can_access_peer(dj, di)) return false;
@@ -170,14 +185,17 @@ bool PrefillFfnImpl::ensure_tree_events(int card, std::string& err) {
 }
 
 bool PrefillFfnImpl::launch_peer_reduce_tree(int buf, const std::vector<int>& tree_peers, int T, float* acc_dst,
-                                             void*& root_done_ev, std::string& err) {
-    root_done_ev = nullptr;
+                                             std::vector<void*>& done_evs, std::string& err,
+                                             std::vector<void*>* rx_done_evs) {
+    done_evs.clear();
+    if (rx_done_evs) rx_done_evs->clear();
     const int M = (int) tree_peers.size();
     if (M < 2) return true;
     std::vector<prefill::PeerShare*> sh((size_t) M);
     std::vector<int> dev((size_t) M);
     std::vector<float*> acc((size_t) M);
     std::vector<cudaStream_t> sout((size_t) M);
+    std::vector<cudaStream_t> sret((size_t) M);
     std::vector<cudaEvent_t> ready_ev((size_t) M);
     std::vector<cudaEvent_t> consumed_ev((size_t) M);
     for (int p = 0; p < M; ++p) {
@@ -187,6 +205,7 @@ bool PrefillFfnImpl::launch_peer_reduce_tree(int buf, const std::vector<int>& tr
         dev[(size_t) p] = sh[(size_t) p]->peer_device();
         acc[(size_t) p] = sh[(size_t) p]->peer_acc_ptr();
         sout[(size_t) p] = (cudaStream_t) sh[(size_t) p]->peer_out_stream();
+        sret[(size_t) p] = (cudaStream_t) sh[(size_t) p]->peer_act_stream();
         ready_ev[(size_t) p] = (cudaEvent_t) sh[(size_t) p]->peer_acc_ready_event();
         consumed_ev[(size_t) p] = (cudaEvent_t) sh[(size_t) p]->peer_acc_consumed_event();
         if (!acc[(size_t) p] || !sout[(size_t) p] || !ready_ev[(size_t) p] || !consumed_ev[(size_t) p]) {
@@ -195,123 +214,151 @@ bool PrefillFfnImpl::launch_peer_reduce_tree(int buf, const std::vector<int>& tr
         }
     }
 
-    // Build PHB-aware balanced binary reduction tree.
-    // For M=5 (G1..G5 all x16): Level 1: G4->G3 (PHB) & G5->G2; Level 2: G3->G1 & G2->G1; Final: G1->G0 (PHB).
-    // For M=6 (all 6 peers):    Level 1: G6->G5 (PHB) & G4->G3 (PHB); Level 2: G5->G2 & G3->G1; Level 3: G2->G1; Final: G1->G0.
-    struct Edge { int src; int dst; int bank; };
-    std::vector<Edge> edges;
-    std::vector<int> recv_cnt((size_t) M, 0);
-    auto add_edge = [&](int src, int dst) {
-        const int b = recv_cnt[(size_t) dst]++;
-        edges.push_back({src, dst, b});
-    };
-    std::vector<int> cur((size_t) M);
-    for (int i = 0; i < M; ++i) cur[(size_t) i] = i;
-    if (M == 5) {
-        add_edge(3, 2);   // G4 -> G3 (PHB 2, 26.8 GB/s)
-        add_edge(4, 1);   // G5 -> G2 (26.1 GB/s)
-        add_edge(2, 0);   // G3 -> G1 (26.1 GB/s)
-        add_edge(1, 0);   // G2 -> G1 (28.2 GB/s)
-        cur = {0};
-    } else if (M == 6) {
-        add_edge(5, 4);
-        add_edge(3, 2);
-        add_edge(4, 1);
-        add_edge(2, 0);
-        add_edge(1, 0);
-        cur = {0};
-    } else {
-        while (cur.size() > 1) {
-            std::vector<int> next;
-            size_t i = 0;
-            if (cur.size() & 1u) {
-                next.push_back(cur[0]);
-                i = 1;
-            }
-            for (; i + 1 < cur.size(); i += 2) {
-                add_edge(cur[i + 1], cur[i]);
-                next.push_back(cur[i]);
-            }
-            cur = std::move(next);
-        }
-    }
-    const int root = cur[0];
-    const int n_slices = (T >= 4096) ? kTreeMaxSlices : (T >= 1024 ? 4 : 1);
     const int64_t n_embd = g_.n_embd;
+    const int buf_off = (buf & (kTreeRing - 1)) * kTreeBanksPerCard * kTreeMaxSlices;
 
     // Order each peer's return stream behind its own compute stream.
     for (int p = 0; p < M; ++p) {
         core::OnDevice od(dev[(size_t) p]);
         const cudaError_t e = cudaStreamWaitEvent(sout[(size_t) p], ready_ev[(size_t) p], 0);
         if (e != cudaSuccess) {
-            err = std::string("deepseek41: P2P tree wait ready: ") + cudaGetErrorString(e);
+            err = std::string("deepseek41: P2P reduce wait ready: ") + cudaGetErrorString(e);
             return false;
         }
     }
 
-    std::vector<std::vector<cudaEvent_t>> prod_ev((size_t) M, std::vector<cudaEvent_t>((size_t) n_slices, nullptr));
-    const int buf_off = (buf & (kTreeRing - 1)) * kTreeBanksPerCard * kTreeMaxSlices;
+    // For M >= 3 peers, run a pipelined S-super-slice Ring Reduce-Scatter across all M peers simultaneously
+    // (zero 2-to-1 fan-in; each peer reads only (M-1)/M of the buffer) overlapped with direct Gather-to-G0 on sret.
+    if (M >= 3 && M - 1 <= kTreeBanksPerCard) {
+        const int S = (T >= 4096) ? 4 : (T >= 1024 ? 2 : 1);
+        const int steps = M - 1;
+        auto seg_bounds = [&](int s, int c, int64_t& off, int64_t& len) {
+            const int st0 = (int) (((int64_t) T * s) / S);
+            const int st1 = (int) (((int64_t) T * (s + 1)) / S);
+            const int span = st1 - st0;
+            const int t0 = st0 + (int) (((int64_t) span * c) / M);
+            const int t1 = st0 + (int) (((int64_t) span * (c + 1)) / M);
+            off = (int64_t) t0 * n_embd;
+            len = (int64_t) (t1 - t0) * n_embd;
+        };
+        auto ev_at = [&](int peer_idx, int step, int s) -> cudaEvent_t {
+            const int card = tree_peers[(size_t) peer_idx];
+            return tree_ev_[(size_t) card][(size_t) (buf_off + step * kTreeMaxSlices + s)];
+        };
+
+        for (int s = 0; s < S; ++s) {
+            for (int step = 0; step < steps; ++step) {
+                for (int v = 0; v < M; ++v) {
+                    const int u = (v + M - 1) % M;
+                    const int c = (v + M - 1 - step) % M;
+                    int64_t off = 0, len = 0;
+                    seg_bounds(s, c, off, len);
+                    cudaEvent_t wait_ev = (step == 0) ? ready_ev[(size_t) u] : ev_at(u, step - 1, s);
+                    cudaEvent_t rec_ev = ev_at(v, step, s);
+                    core::OnDevice od(dev[(size_t) v]);
+                    cudaError_t e = cudaStreamWaitEvent(sout[(size_t) v], wait_ev, 0);
+                    if (e != cudaSuccess) {
+                        err = std::string("deepseek41: P2P ring wait: ") + cudaGetErrorString(e);
+                        return false;
+                    }
+                    if (len > 0) kernels::add_inplace_vec4(acc[(size_t) v] + off, acc[(size_t) u] + off, len, sout[(size_t) v]);
+                    e = cudaEventRecord(rec_ev, sout[(size_t) v]);
+                    if (e != cudaSuccess) {
+                        err = std::string("deepseek41: P2P ring record: ") + cudaGetErrorString(e);
+                        return false;
+                    }
+                }
+            }
+            // Super-slice s is fully reduced: peer v owns chunk (v + 1) % M. Stream to GPU 0 on sret[v] in parallel
+            // while sout runs super-slice s + 1.
+            for (int v = 0; v < M; ++v) {
+                const int c_fin = (v + 1) % M;
+                int64_t off = 0, len = 0;
+                seg_bounds(s, c_fin, off, len);
+                cudaStream_t gs = sret[(size_t) v] ? sret[(size_t) v] : sout[(size_t) v];
+                core::OnDevice od(dev[(size_t) v]);
+                cudaError_t e = cudaStreamWaitEvent(gs, ev_at(v, steps - 1, s), 0);
+                if (e == cudaSuccess && len > 0) {
+                    e = cudaMemcpyPeerAsync(acc_dst + off, device_, acc[(size_t) v] + off, dev[(size_t) v],
+                                            (size_t) len * sizeof(float), gs);
+                }
+                if (e != cudaSuccess) {
+                    err = std::string("deepseek41: P2P ring gather: ") + cudaGetErrorString(e);
+                    return false;
+                }
+            }
+        }
+        done_evs.reserve((size_t) M);
+        if (rx_done_evs) rx_done_evs->reserve((size_t) M);
+        for (int v = 0; v < M; ++v) {
+            const int succ = (v + 1) % M;
+            cudaStream_t gs = sret[(size_t) v] ? sret[(size_t) v] : sout[(size_t) v];
+            core::OnDevice od(dev[(size_t) v]);
+            // Ensure both our own gather copies AND our ring successor's final read of acc[v] have completed
+            // before signaling consumed_ev[v] (which releases d_acc for next layer's memset and unblocks G0 wsum).
+            cudaError_t e = cudaStreamWaitEvent(gs, ev_at(succ, steps - 1, S - 1), 0);
+            if (e == cudaSuccess) e = cudaEventRecord(consumed_ev[(size_t) v], gs);
+            if (e != cudaSuccess) {
+                err = std::string("deepseek41: P2P ring release: ") + cudaGetErrorString(e);
+                return false;
+            }
+            (void) cudaStreamQuery(sout[(size_t) v]);
+            if (gs != sout[(size_t) v]) (void) cudaStreamQuery(gs);
+            done_evs.push_back((void*) consumed_ev[(size_t) v]);
+            if (rx_done_evs) rx_done_evs->push_back((void*) ev_at(v, steps - 1, S - 1));
+        }
+        return true;
+    }
+
+    // M == 2 (or fallback): pipelined binary tree G1 <- G2 -> G0.
+    const int n_slices = (T >= 4096) ? kTreeMaxSlices : (T >= 1024 ? 4 : 1);
     for (int s = 0; s < n_slices; ++s) {
         const int t0 = (int) (((int64_t) T * s) / n_slices);
         const int t1 = (int) (((int64_t) T * (s + 1)) / n_slices);
         if (t1 <= t0) continue;
         const int64_t off = (int64_t) t0 * n_embd;
         const int64_t len = (int64_t) (t1 - t0) * n_embd;
-        for (const Edge& ed : edges) {
-            const int u = ed.src, v = ed.dst;
-            const int card_v = tree_peers[(size_t) v];
-            cudaEvent_t ev = tree_ev_[(size_t) card_v][(size_t) (buf_off + ed.bank * kTreeMaxSlices + s)];
-            {
-                core::OnDevice od(dev[(size_t) v]);
-                cudaError_t e = cudaSuccess;
-                if (prod_ev[(size_t) u][(size_t) s] != nullptr)
-                    e = cudaStreamWaitEvent(sout[(size_t) v], prod_ev[(size_t) u][(size_t) s], 0);
-                else if (s == 0)
-                    e = cudaStreamWaitEvent(sout[(size_t) v], ready_ev[(size_t) u], 0);
-                if (e != cudaSuccess) {
-                    err = std::string("deepseek41: P2P tree edge wait: ") + cudaGetErrorString(e);
-                    return false;
-                }
-                kernels::add_inplace_vec4(acc[(size_t) v] + off, acc[(size_t) u] + off, len, sout[(size_t) v]);
-                e = cudaEventRecord(ev, sout[(size_t) v]);
-                if (e != cudaSuccess) {
-                    err = std::string("deepseek41: P2P tree edge record: ") + cudaGetErrorString(e);
-                    return false;
-                }
-            }
-            prod_ev[(size_t) v][(size_t) s] = ev;
-            if (s == n_slices - 1) {
-                core::OnDevice ou(dev[(size_t) u]);
-                cudaError_t e = cudaStreamWaitEvent(sout[(size_t) u], ev, 0);
-                if (e == cudaSuccess) e = cudaEventRecord(consumed_ev[(size_t) u], sout[(size_t) u]);
-                if (e != cudaSuccess) {
-                    err = std::string("deepseek41: P2P tree release src: ") + cudaGetErrorString(e);
-                    return false;
-                }
-            }
-        }
+        cudaEvent_t ev = tree_ev_[(size_t) tree_peers[0]][(size_t) (buf_off + s)];
         {
-            core::OnDevice oroot(dev[(size_t) root]);
-            const cudaError_t e = cudaMemcpyPeerAsync(acc_dst + off, device_, acc[(size_t) root] + off,
-                                                      dev[(size_t) root], (size_t) len * sizeof(float), sout[(size_t) root]);
+            core::OnDevice od(dev[0]);
+            cudaError_t e = (s == 0) ? cudaStreamWaitEvent(sout[0], ready_ev[1], 0) : cudaSuccess;
             if (e != cudaSuccess) {
-                err = std::string("deepseek41: P2P tree root copy: ") + cudaGetErrorString(e);
+                err = std::string("deepseek41: P2P tree edge wait: ") + cudaGetErrorString(e);
+                return false;
+            }
+            kernels::add_inplace_vec4(acc[0] + off, acc[1] + off, len, sout[0]);
+            e = cudaEventRecord(ev, sout[0]);
+            if (e == cudaSuccess)
+                e = cudaMemcpyPeerAsync(acc_dst + off, device_, acc[0] + off, dev[0], (size_t) len * sizeof(float), sout[0]);
+            if (e != cudaSuccess) {
+                err = std::string("deepseek41: P2P tree copy: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        if (s == n_slices - 1) {
+            core::OnDevice ou(dev[1]);
+            cudaError_t e = cudaStreamWaitEvent(sout[1], ev, 0);
+            if (e == cudaSuccess) e = cudaEventRecord(consumed_ev[1], sout[1]);
+            if (e != cudaSuccess) {
+                err = std::string("deepseek41: P2P tree release src: ") + cudaGetErrorString(e);
                 return false;
             }
         }
     }
-    for (int p = 0; p < M; ++p) {
-        core::OnDevice od(dev[(size_t) p]);
-        if (p == root) {
-            const cudaError_t e = cudaEventRecord(consumed_ev[(size_t) root], sout[(size_t) root]);
-            if (e != cudaSuccess) {
-                err = std::string("deepseek41: P2P tree root record: ") + cudaGetErrorString(e);
-                return false;
-            }
+    {
+        core::OnDevice od(dev[0]);
+        const cudaError_t e = cudaEventRecord(consumed_ev[0], sout[0]);
+        if (e != cudaSuccess) {
+            err = std::string("deepseek41: P2P tree root record: ") + cudaGetErrorString(e);
+            return false;
         }
-        (void) cudaStreamQuery(sout[(size_t) p]);
+        (void) cudaStreamQuery(sout[0]);
     }
-    root_done_ev = (void*) consumed_ev[(size_t) root];
+    {
+        core::OnDevice ou(dev[1]);
+        (void) cudaStreamQuery(sout[1]);
+    }
+    done_evs.push_back((void*) consumed_ev[0]);
     return true;
 }
 
@@ -423,7 +470,8 @@ void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host,
 
 // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
 bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
-                std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event) {
+                std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event,
+                const void* xq_main) {
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
@@ -495,9 +543,9 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         }
     } else if (tier_->pool()) {
         // Take the smallest jobs first, keeping at least as many pinned experts on the bus as the CPU has rows.
-        // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
-        // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
-        const bool skip_cpu = split_share_ != nullptr && T >= 512;
+        // When parallel peer GPUs are running on their own PCIe links, skip the slower CPU fallback once T >= 256
+        // (or T >= 512 for single split partner) so GPUs never stall waiting on cpu_thread.join().
+        const bool skip_cpu = (split_share_ != nullptr && T >= 512) || (share_count() >= 2 && T >= 256);
         for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
@@ -531,18 +579,39 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 ram.push_back(e);
             }
         }
-        // Distribute RAM experts evenly across main and peers on medium short prompts (T >= 128).
+        // Distribute RAM experts weighted by each card's measured PCIe link speed so slow x8 peers (e.g. G6)
+        // never bottleneck x16 peers or GPU 0 on medium short prompts (T >= 128).
         if (T >= 128 && !ram.empty()) {
             std::reverse(ram.begin(), ram.end());
-            int rr = 0;
-            // Give half of RAM experts to peers (round-robin across peer cards) and half to main card.
-            const size_t peer_ram = ram.size() * (size_t) nc / (size_t) (nc + 1);
-            for (size_t i = 0; i < peer_ram; ++i) {
-                const int c = (rr++) % nc;
-                if (share_at(c)) {
-                    peers_by_card[(size_t) c].push_back(ram[i]);
-                    p_rows[(size_t) c] += (int64_t) by[(size_t) ram[i]].size();
-                    stays[(size_t) ram[i]] = 1;
+            const bool have_cr = tier_->card_share_rates().size() >= (size_t) nc;
+            const double link0 = have_cr ? std::max(tier_->card_share_rates()[0].link0, 1e9) : 1.0;
+            std::vector<double> w_card((size_t) nc + 1, 0.0);
+            w_card[0] = link0;   // main card
+            double w_sum = link0;
+            for (int c = 0; c < nc; ++c) {
+                if (!share_at(c)) continue;
+                const double lc = have_cr ? std::max(tier_->card_share_rates()[(size_t) c].link1, 1e9) : 1.0;
+                w_card[(size_t) c + 1] = lc;
+                w_sum += lc;
+            }
+            std::vector<int> load((size_t) nc + 1, 0);
+            for (int e : ram) {
+                int best = 0;
+                double best_t = (double) (load[0] + 1) / w_card[0];
+                for (int c = 0; c < nc; ++c) {
+                    if (w_card[(size_t) c + 1] <= 0.0) continue;
+                    const double t = (double) (load[(size_t) c + 1] + 1) / w_card[(size_t) c + 1];
+                    if (t < best_t) {
+                        best_t = t;
+                        best = c + 1;
+                    }
+                }
+                ++load[(size_t) best];
+                if (best > 0) {
+                    const int c = best - 1;
+                    peers_by_card[(size_t) c].push_back(e);
+                    p_rows[(size_t) c] += (int64_t) by[(size_t) e].size();
+                    stays[(size_t) e] = 1;
                     any_peer = true;
                 }
             }
@@ -580,33 +649,95 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
     if (any_peer) {
+        std::vector<int> active_cards, fast_active;
+        const bool have_cr = tier_ && tier_->card_share_rates().size() >= (size_t) nc && nc > 0;
+        const double link0_rt = have_cr ? std::max(tier_->card_share_rates()[0].link0, 1e9) : 0.0;
         int owner_c = -1;
         int64_t owner_rows = -1;
         for (int c = 0; c < nc; ++c) {
             if (peers_by_card[(size_t) c].empty()) continue;
+            active_cards.push_back(c);
             int64_t rsum = 0;
             for (int e : peers_by_card[(size_t) c]) rsum += (int64_t) by[(size_t) e].size();
             if (rsum > owner_rows) {
                 owner_rows = rsum;
                 owner_c = c;
             }
+            const prefill::PeerShare* sh = share_at(c);
+            if (sh && sh->can_reduce(T) && (!have_cr || tier_->card_share_rates()[(size_t) c].link1 >= 0.70 * link0_rt))
+                fast_active.push_back(c);
         }
-        auto launch_short = [&](int c, bool allow_red) -> bool {
-            if (c < 0 || c >= nc || peers_by_card[(size_t) c].empty()) return true;
-            const float* acc = nullptr;
-            if (!start_peer(il, c, T, x, w, by, peers_by_card[(size_t) c], at, at, map_h, acc, stream, err,
-                            input_ready_event, allow_red))
-                return false;
-            if (acc) s.peer_acc = acc;
-            s.peer = true;
-            s.layer = tl;
-            s.peer_shares.push_back(share_at(c));
-            s.peer_stream = stream;
-            return true;
+        const bool use_tree = w != nullptr && can_tree_reduce(fast_active, T);
+        std::vector<uint8_t> is_tree((size_t) nc, 0);
+        if (use_tree)
+            for (int c : fast_active) is_tree[(size_t) c] = 1;
+
+        // Topological 2-hop broadcast order: roots (0, 2) pull directly from G0; children (1<-0, 3<-2, 4<-0, 5<-1)
+        // relay in parallel so G0 TX drops from 6x to 2x.
+        std::vector<std::pair<int, int>> launch_plan;   // (card, relay_card or -1)
+        const size_t na = active_cards.size();
+        auto add_node = [&](size_t idx, int relay_idx) {
+            if (idx >= na) return;
+            const int c = active_cards[idx];
+            int rc = -1;
+            if (xq_main != nullptr && relay_idx >= 0 && (size_t) relay_idx < na) {
+                const int cand = active_cards[(size_t) relay_idx];
+                if (share_at(cand) && share_at(cand)->p2p_active() &&
+                    core::can_access_peer(share_at(c)->peer_device(), share_at(cand)->peer_device()))
+                    rc = cand;
+            }
+            launch_plan.emplace_back(c, rc);
         };
-        if (owner_c >= 0 && !launch_short(owner_c, /*allow_red=*/true)) return false;
-        for (int c = 0; c < nc; ++c)
-            if (c != owner_c && !launch_short(c, /*allow_red=*/false)) return false;
+        if (na > 0) add_node(0, -1);
+        if (na > 2) add_node(2, -1);
+        if (na > 1) add_node(1, 0);
+        if (na > 3) add_node(3, 2);
+        if (na > 4) add_node(4, 1);
+        if (na > 5) add_node(5, 3);
+        for (size_t i = 6; i < na; ++i) add_node(i, (int) ((i - 1) / 2));
+
+        std::vector<int> tree_peers;
+        for (const auto& [c, rc] : launch_plan) {
+            const bool keep = use_tree && is_tree[(size_t) c];
+            const bool allow_red = keep || (!use_tree && c == owner_c);
+            const float* acc = nullptr;
+            prefill::PeerShare* relay = rc >= 0 ? share_at(rc) : nullptr;
+            if (!start_peer(il, c, T, x, w, by, peers_by_card[(size_t) c], at, at, map_h, acc, stream, err,
+                            input_ready_event, allow_red, xq_main, keep, relay))
+                return false;
+            if (keep && acc) {
+                tree_peers.push_back(c);
+            } else {
+                if (acc) s.peer_acc = acc;
+                s.peer = true;
+                s.layer = tl;
+                s.peer_shares.push_back(share_at(c));
+                s.peer_stream = stream;
+            }
+        }
+        if (tree_peers.size() >= 2) {
+            float* tree_acc_dst = rows_ + (size_t) at * (size_t) g_.n_embd;
+            s.peer_acc = tree_acc_dst;
+            at += (int64_t) T;
+            if (!launch_peer_reduce_tree(il, tree_peers, T, tree_acc_dst, s.tree_done_evs, err)) return false;
+        } else if (tree_peers.size() == 1) {
+            const int c = tree_peers[0];
+            prefill::PeerShare* sh = share_at(c);
+            if (!sh->drain_submit(err)) return false;
+            float* tree_acc_dst = rows_ + (size_t) at * (size_t) g_.n_embd;
+            s.peer_acc = tree_acc_dst;
+            at += (int64_t) T;
+            const int dev = sh->peer_device();
+            cudaStream_t sout = (cudaStream_t) sh->peer_out_stream();
+            cudaEvent_t ready = (cudaEvent_t) sh->peer_acc_ready_event();
+            cudaEvent_t consumed = (cudaEvent_t) sh->peer_acc_consumed_event();
+            core::OnDevice od(dev);
+            cudaStreamWaitEvent(sout, ready, 0);
+            cudaMemcpyPeerAsync(tree_acc_dst, device_, sh->peer_acc_ptr(), dev, (size_t) T * (size_t) g_.n_embd * 4, sout);
+            cudaEventRecord(consumed, sout);
+            (void) cudaStreamQuery(sout);
+            s.tree_done_evs.push_back((void*) consumed);
+        }
     }
     s.cpu_at = at;
     for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
@@ -643,6 +774,15 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
         for (prefill::PeerShare* sh : shares)
             if (sh && !sh->join(stream, err)) return false;
     }
+    for (void* ev : s.tree_done_evs) {
+        if (!ev) continue;
+        const cudaError_t we = cudaStreamWaitEvent((cudaStream_t) stream, (cudaEvent_t) ev, 0);
+        if (we != cudaSuccess) {
+            err = std::string("deepseek41: P2P ring join: ") + cudaGetErrorString(we);
+            return false;
+        }
+    }
+    s.tree_done_evs.clear();
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
     if (cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, m_.prompt_host().hrows, rows * n * sizeof(float),
@@ -757,42 +897,42 @@ void PrefillFfnImpl::plan_peer() {
             if (share_at(c) && (owner_c < 0 || p_rows[(size_t) c] > p_rows[(size_t) owner_c])) owner_c = c;
         const bool owner_can_red = owner_c >= 0 && share_at(owner_c)->can_reduce(T);
 
-        // Per-peer P2P tree-reduce tail time (pipelined 8-slice binary tree over fast x16 peers).
+        // Per-peer P2P ring reduce-scatter + gather tail time (pipelined across S super-slices).
         std::vector<double> tree_tail((size_t) nc, 0.0);
         if (use_tree) {
-            const int n_slices = (T >= 4096) ? kTreeMaxSlices : (T >= 1024 ? 4 : 1);
-            const double slice_t = (red_bytes / (double) n_slices) / link0;
             const size_t nf = fast_cards.size();
-            if (nf == 2) {
+            if (nf >= 3) {
+                const int S = (T >= 4096) ? 4 : (T >= 1024 ? 2 : 1);
+                const double ring_frac = (double) (nf - 1) / (double) nf;
+                for (int c : fast_cards) {
+                    const double lk = std::max(cr[(size_t) c].link1, 1e9);
+                    tree_tail[(size_t) c] = std::max(red_bytes * ring_frac / lk, red_bytes / link0) +
+                                            (red_bytes / (double) S) / link0;
+                }
+            } else if (nf == 2) {
+                const int n_slices = (T >= 4096) ? kTreeMaxSlices : (T >= 1024 ? 4 : 1);
+                const double slice_t = (red_bytes / (double) n_slices) / link0;
                 const double lk12 = std::max(std::min(cr[(size_t) fast_cards[0]].link1, cr[(size_t) fast_cards[1]].link1), 1e9);
                 tree_tail[(size_t) fast_cards[1]] = red_bytes / lk12 + 1.0 * slice_t;
                 tree_tail[(size_t) fast_cards[0]] = red_bytes / lk12 + 1.0 * slice_t;
-            } else if (nf == 5) {
-                const double lk34 = std::max(std::min(cr[(size_t) fast_cards[2]].link1, cr[(size_t) fast_cards[3]].link1), 1e9);
-                const double lk25 = std::max(std::min(cr[(size_t) fast_cards[1]].link1, cr[(size_t) fast_cards[4]].link1), 1e9);
-                const double lk12 = std::max(std::min(cr[(size_t) fast_cards[0]].link1, cr[(size_t) fast_cards[1]].link1), 1e9);
-                tree_tail[(size_t) fast_cards[4]] = red_bytes / lk25 + 2.0 * slice_t;
-                tree_tail[(size_t) fast_cards[3]] = red_bytes / lk34 + 2.0 * slice_t;
-                tree_tail[(size_t) fast_cards[2]] = red_bytes / lk34 + 2.0 * slice_t;
-                tree_tail[(size_t) fast_cards[1]] = red_bytes / lk25 + 2.0 * slice_t;
-                tree_tail[(size_t) fast_cards[0]] = red_bytes / lk12 + 1.0 * slice_t;
-            } else {
-                for (int c : fast_cards) {
-                    const double lk = std::max(cr[(size_t) c].link1, 1e9);
-                    tree_tail[(size_t) c] = red_bytes / lk + 2.0 * slice_t;
-                }
             }
         }
 
         // Compute (global makespan, candidate card's own finish time) for assigning one RAM expert to `cand`.
+        // Model G0's effective pre-route lead conservatively (defer_next holds next-layer H2D behind d_acc return)
+        // and price slow non-tree peers (e.g. x8 G6) honestly against fast x16 ring peers so neither G0 nor G6 hoards
+        // excessive RAM experts.
+        const double g0_eff_lead = use_tree ? 0.50 * lead_s : lead_s;
         auto eval_cand = [&](int cand) -> std::pair<double, double> {
             const int64_t mr = main_rows + (cand == -1 ? each : 0);
             const double mb = main_bytes + (cand == -1 ? blob : 0.0);
-            double gpu0_rx = std::max(0.0, mb - lead_s * link0) + (use_tree ? red_bytes : 0.0);
+            double gpu0_rx = std::max(0.0, mb - g0_eff_lead * link0) + (use_tree ? red_bytes : 0.0);
             double gpu0_tx = 0.0;
             const double t_main_comp = (double) mr / rows0;
             double worst = t_main_comp;
             double t_self = 0.0;
+            const int bcast_direct = use_tree ? std::min<int>(nc, 2) : nc;
+            gpu0_tx = (double) bcast_direct * act_bytes;
             for (int c = 0; c < nc; ++c) {
                 const int pe = p_exp[(size_t) c] + (cand == c ? 1 : 0);
                 if (pe == 0) continue;
@@ -803,7 +943,6 @@ void PrefillFfnImpl::plan_peer() {
                 const double t_stage = std::max(0.0, pb / lk - p_lead_s[(size_t) c]);
                 const double t_comp = (double) pr / r1;
                 const double t_act = act_bytes / lk;
-                gpu0_tx += act_bytes;
                 double t_p = 0.0;
                 if (use_tree && in_tree[(size_t) c]) {
                     t_p = t_act + std::max(t_stage, t_comp) + tree_tail[(size_t) c];
@@ -812,8 +951,10 @@ void PrefillFfnImpl::plan_peer() {
                     const double ret_b = use_red ? red_bytes : (double) pr * out_row;
                     gpu0_rx += ret_b;
                     const double t_ret = ret_b / lk;
+                    // On x8 peers (link < 0.7*link0), H2D and P2P return contend on the half-width link and must finish
+                    // well before the x16 ring completes.
                     t_p = use_red ? (t_act + std::max(t_stage, t_comp) + t_ret)
-                                  : (t_act + std::max({t_stage, t_comp, t_ret}));
+                                  : (t_act + std::max(t_stage + t_ret, t_comp));
                 }
                 if (cand == c) t_self = t_p;
                 if (t_p > worst) worst = t_p;
@@ -832,6 +973,9 @@ void PrefillFfnImpl::plan_peer() {
             auto best_score = eval_cand(-1);
             for (int c = 0; c < nc; ++c) {
                 if (!share_at(c)) continue;
+                // When fast x16 peers are running Ring Reduce-Scatter, keep slow half-width x8 peers (e.g. G6)
+                // focused strictly on their resident home experts so x8 H2D + raw P2P return never stall the layer.
+                if (use_tree && !in_tree[(size_t) c] && cr[(size_t) c].link1 < 0.70 * link0) continue;
                 const auto sc = eval_cand(c);
                 const bool better = (sc.first + 1e-9 < best_score.first) ||
                                     (std::abs(sc.first - best_score.first) <= 1e-9 && sc.second + 1e-9 < best_score.second);
@@ -1082,7 +1226,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 // layer boundaries, so the bus copies overlap the attention and the products of the layers before. The second card
 // computes its share beside them.
 bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
-                                  std::string& err, cudaEvent_t input_ready) {
+                                  std::string& err, cudaEvent_t input_ready, float* shared_out) {
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, NE = g_.n_expert;
     const int G = (NE + kStageExperts - 1) / kStageExperts;
@@ -1145,7 +1289,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
 
     int64_t at = (int64_t) tok_n;
     const float* peer_acc = nullptr;
-    void* tree_done_ev = nullptr;
+    std::vector<void*> tree_done_evs;
     std::vector<int> launched_peers;
     std::vector<int> tree_peers;
     float* tree_acc_dst = nullptr;
@@ -1161,63 +1305,87 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             slow_active.push_back(c);
     }
 
-    // Run the pipelined PHB-aware P2P binary reduction tree over fast-link peers (>= 70% of main link speed, e.g.
+    // Build a collision-free balanced binary broadcast tree across all active peers:
+    //   Hop 1 (3.5 ms): G0->G1
+    //   Hop 2 (3.5 ms): G0->G3 || G1->G2
+    //   Hop 3 (3.5 ms): G3->G4 || G2->G5 (and G4->G6 for slow x8 peer)
+    // Zero GPU has two concurrent outgoing TX copies, so every x16 peer receives d_act in <= 10.5 ms!
+    std::vector<int> all_active;
+    all_active.reserve((size_t) nc);
+    for (int c : fast_active) all_active.push_back(c);
+    for (int c : slow_active) all_active.push_back(c);
+
+    std::vector<std::pair<int, int>> bcast_plan;   // (card, relay_card or -1)
+    const size_t na = all_active.size();
+    auto add_bcast = [&](size_t idx, int relay_idx) {
+        if (idx >= na) return;
+        const int c = all_active[idx];
+        int rc = -1;
+        if (peer_xq != nullptr && relay_idx >= 0 && (size_t) relay_idx < na) {
+            const int cand = all_active[(size_t) relay_idx];
+            if (share_at(cand) && share_at(cand)->p2p_active() &&
+                core::can_access_peer(share_at(c)->peer_device(), share_at(cand)->peer_device()))
+                rc = cand;
+        }
+        bcast_plan.emplace_back(c, rc);
+    };
+    if (na > 0) add_bcast(0, -1);   // G1 <- G0
+    if (na > 2) add_bcast(2, -1);   // G3 <- G0
+    if (na > 1) add_bcast(1, 0);    // G2 <- G1
+    if (na > 3) add_bcast(3, 2);    // G4 <- G3 (PHB)
+    if (na > 4) add_bcast(4, 1);    // G5 <- G2 (no collision on G1!)
+    if (na > 5) add_bcast(5, 3);    // G6 <- G4 (zero contention with G0/G1/G2/G3!)
+    for (size_t i = 6; i < na; ++i) add_bcast(i, (int) ((i - 1) / 2));
+
+    // Run the pipelined Ring Reduce-Scatter -> Gather to G0 over fast-link peers (>= 70% of main link speed, e.g.
     // x16 GPUs G1..G5) while slow-link peers (e.g. x8 GPU G6) stream their smaller raw rows overlapped with compute.
     const bool use_tree = w != nullptr && can_tree_reduce(fast_active, T);
+    std::vector<uint8_t> is_fast((size_t) nc, 0);
+    for (int c : fast_active) is_fast[(size_t) c] = 1;
+
     if (use_tree) {
-        tree_peers.reserve(fast_active.size());
-        for (int c : fast_active) {
+        std::vector<uint8_t> in_tree_ok((size_t) nc, 0);
+        for (const auto& [c, rc] : bcast_plan) {
+            const bool keep = is_fast[(size_t) c] != 0;
             int64_t end = at;
             const float* acc = nullptr;
+            prefill::PeerShare* relay = rc >= 0 ? share_at(rc) : nullptr;
             if (!start_peer(il, c, T, x, w, by, peer_lists[(size_t) c], at, end, map_h, acc, st, err, peer_ev,
-                            /*allow_reduce=*/true, peer_xq, /*keep_on_peer=*/true))
+                            /*allow_reduce=*/keep, peer_xq, /*keep_on_peer=*/keep, relay))
                 return false;
-            if (acc) {
-                tree_peers.push_back(c);
+            if (keep && acc) {
+                in_tree_ok[(size_t) c] = 1;
             } else {
                 at = end;
                 launched_peers.push_back(c);
             }
         }
-        for (size_t si = 0; si < slow_active.size(); ++si) {
-            const int c = slow_active[si];
-            int64_t end = at;
-            const float* acc = nullptr;
-            // Relay d_act from G1/G2 to G3/G4/G5 (2-hop broadcast) while sending G0->G6 directly, halving GPU 0 TX!
-            prefill::PeerShare* relay = nullptr;
-            if (peer_xq != nullptr && !tree_peers.empty() && si + 1 < slow_active.size()) {
-                relay = share_at(tree_peers[si % tree_peers.size()]);
-            }
-            if (!start_peer(il, c, T, x, w, by, peer_lists[(size_t) c], at, end, map_h, acc, st, err, peer_ev,
-                            /*allow_reduce=*/false, peer_xq, /*keep_on_peer=*/false, relay))
-                return false;
-            at = end;
-            launched_peers.push_back(c);
-        }
+        // Preserve natural hardware order (G1, G2, G3, G4, G5) for PHB-local ring adjacency (G1->G2, G3->G4).
+        tree_peers.reserve(fast_active.size());
+        for (int c : fast_active)
+            if (in_tree_ok[(size_t) c]) tree_peers.push_back(c);
         if (!tree_peers.empty()) {
             tree_acc_dst = rows_ + (size_t) at * (size_t) g_.n_embd;
             peer_acc = tree_acc_dst;
             at += (int64_t) T;
         }
     } else {
-        // Launch the largest peer first so its peer-side Reduce shrinks its rows_ slice to T rows, then all helper peers.
-        auto launch_one = [&](int c, bool allow_red) -> bool {
-            if (c < 0 || c >= nc || peer_lists[(size_t) c].empty()) return true;
+        for (const auto& [c, rc] : bcast_plan) {
+            const bool allow_red = (c == owner_c);
             int64_t end = at;
             const float* acc = nullptr;
+            prefill::PeerShare* relay = rc >= 0 ? share_at(rc) : nullptr;
             if (!start_peer(il, c, T, x, w, by, peer_lists[(size_t) c], at, end, map_h, acc, st, err, peer_ev,
-                            allow_red, peer_xq, /*keep_on_peer=*/false))
+                            allow_red, peer_xq, /*keep_on_peer=*/false, relay))
                 return false;
             if (acc) peer_acc = acc;
             at = end;
             launched_peers.push_back(c);
-            return true;
-        };
-        if (owner_c >= 0 && !launch_one(owner_c, /*allow_red=*/true)) return false;
-        for (int c = 0; c < nc; ++c)
-            if (c != owner_c && !launch_one(c, /*allow_red=*/false)) return false;
+        }
     }
-    if (tl_cur + 1 < run_layers_) prepare_peer(il + 1);
+    const bool defer_peer_stage =
+        !tree_peers.empty() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
+    if (tl_cur + 1 < run_layers_ && !defer_peer_stage) prepare_peer(il + 1);
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the
     // compute stream never stalls behind copy_'s H2D prefetches mid-layer or right before weighted_sum_tokens.
@@ -1320,8 +1488,9 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         while (can_issue_next(lim_layer))
             if (!issue_next(err)) return false;
     }
+    std::vector<void*> ring_rx_evs;
     if (tree_peers.size() >= 2) {
-        if (!launch_peer_reduce_tree(il, tree_peers, T, tree_acc_dst, tree_done_ev, err)) return false;
+        if (!launch_peer_reduce_tree(il, tree_peers, T, tree_acc_dst, tree_done_evs, err, &ring_rx_evs)) return false;
     } else if (tree_peers.size() == 1) {
         const int c = tree_peers[0];
         prefill::PeerShare* sh = share_at(c);
@@ -1335,14 +1504,28 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         cudaMemcpyPeerAsync(tree_acc_dst, device_, sh->peer_acc_ptr(), dev, (size_t) T * (size_t) g_.n_embd * 4, sout);
         cudaEventRecord(consumed, sout);
         (void) cudaStreamQuery(sout);
-        tree_done_ev = (void*) consumed;
+        tree_done_evs.push_back((void*) consumed);
     }
+    if (defer_peer_stage && tl_cur + 1 < run_layers_) {
+        // Hold next layer's peer H2D staging only until this peer's ring RX (add_vec4_kernel) finishes, so next-layer
+        // H2D RX overlaps Gather-to-G0 TX in full duplex AND Layer L+1's 35 ms Attention!
+        const auto& wait_evs = !ring_rx_evs.empty() ? ring_rx_evs : tree_done_evs;
+        for (size_t pi = 0; pi < tree_peers.size(); ++pi) {
+            if (pi < wait_evs.size() && wait_evs[pi])
+                share_at(tree_peers[pi])->wait_stage(wait_evs[pi]);
+        }
+        prepare_peer(il + 1);
+    }
+    // Run the shared expert on GPU 0 while peers complete their Ring Reduce-Scatter + Gather-to-G0, completely hiding
+    // shared_expert inside GPU 0's idle gap before weighted_sum_tokens!
+    if (shared_out && !shared(il, T, x, shared_out, st, err)) return false;
     for (int c : launched_peers)
         if (!share_at(c)->join(st, err)) return false;
-    if (tree_done_ev != nullptr) {
-        const cudaError_t we = cudaStreamWaitEvent(st, (cudaEvent_t) tree_done_ev, 0);
+    for (void* ev : tree_done_evs) {
+        if (!ev) continue;
+        const cudaError_t we = cudaStreamWaitEvent(st, (cudaEvent_t) ev, 0);
         if (we != cudaSuccess) {
-            err = std::string("deepseek41: P2P tree join: ") + cudaGetErrorString(we);
+            err = std::string("deepseek41: P2P ring join: ") + cudaGetErrorString(we);
             return false;
         }
     }
@@ -1350,8 +1533,8 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         for (int c : launched_peers)
             if (void* ev = share_at(c)->done_event())
                 cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
-        if (tree_done_ev != nullptr)
-            cudaStreamWaitEvent(copy_, (cudaEvent_t) tree_done_ev, 0);
+        for (void* ev : tree_done_evs)
+            if (ev) cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
         const int next_lim =
             (tl_cur + 1 < run_layers_ &&
              (int64_t) layer_tokens_[(size_t) (tl_cur + 1)] * (int64_t) g_.n_embd * 4 >= (128ll << 20))

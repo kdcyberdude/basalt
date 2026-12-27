@@ -70,7 +70,7 @@ public:
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
     /// [T][k] device). The router selects the experts. An early weight copy is usable only for its matching expert.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
-                        void* stream, std::string& err) = 0;
+                        void* stream, std::string& err, float* shared_out = nullptr) = 0;
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;

@@ -330,7 +330,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!has_stq_ && tier_ && wants_ahead(T)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int lim =
@@ -378,7 +378,7 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
 }
 
 bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
-            std::string& err) {
+            std::string& err, float* shared_out) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used;
@@ -403,6 +403,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
     if (layer_is_exl3(el)) {
         ahead_primed_ = false;
+        if (shared_out && !shared(il, T, x, shared_out, stream, err)) return false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
             return false;
         return routed_stq(il, T, x, staged && ids_x_f16_ready_, w, out, st, err);
@@ -415,11 +416,11 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
-        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!has_stq_ && tier_ && wants_ahead(T)) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
-    if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready);
+    if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready, shared_out);
     int32_t* const map_h = h_map_[buf];
     std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
     for (int e = 0; e < T * K; ++e) {
@@ -444,8 +445,16 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
     } const drain{blob_reads_};
     if (!files_.experts.empty() && !start_files(tl, err)) return false;
+    const bool use_shared_xq = xq_tok_ != nullptr && has_share() && !used.empty();
+    if (use_shared_xq) {
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+        cudaEventRecord(xq_ev_, st);
+    }
     Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err,
+                             use_shared_xq ? (void*) xq_ev_ : (void*) input_ready,
+                             use_shared_xq ? xq_tok_ : nullptr))
+        return false;
 
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
@@ -455,7 +464,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                                     used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
     const uint64_t first = launch_;
     const size_t stride = staged_stride(el);
-    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    if (!used.empty() && !use_shared_xq) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
     int64_t pos = 0;
@@ -581,6 +590,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         pos += rows;
     }
     if (!files_.experts.empty() && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
+    // Run the shared expert while peer GPUs finish their experts/reduction so GPU 0 never sits idle before joining.
+    if (shared_out && !shared(il, T, x, shared_out, stream, err)) return false;
     // The other card reuses the pinned staging once these copies finish.
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
     if (!finish_share(share, stream, err)) return false;

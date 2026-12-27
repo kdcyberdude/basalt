@@ -137,6 +137,8 @@ public:
     void* peer_act_ready_event() const;
     /// Orders this peer's next activation overwrite behind `ev` (e.g. a downstream peer finishing its P2P pull).
     void wait_act_reader(void* ev);
+    /// Orders this peer's expert H2D staging stream behind `ev` (e.g. so next-layer H2D does not contend with ring RX).
+    void wait_stage(void* ev);
     /// Peer-side FP32 reduction buffer [n_tokens, n_embd] (valid after a `run` with `Reduce::active`).
     float* peer_acc_ptr() const;
     /// Peer-side event recorded on the compute stream when `peer_acc_ptr()` is ready (opaque cudaEvent_t).
@@ -145,6 +147,8 @@ public:
     void* peer_acc_consumed_event() const;
     /// Peer-side return stream (opaque cudaStream_t) used to run P2P tree-reduce hops without stalling compute/staging.
     void* peer_out_stream() const;
+    /// Peer-side activation pull stream (opaque cudaStream_t), idle after d_act broadcast and reusable for gather-to-main.
+    void* peer_act_stream() const;
     /// Waits for the worker thread to finish enqueueing the last `run`'s CUDA work (does not sync GPU) and checks errors.
     bool drain_submit(std::string& err);
 

@@ -118,7 +118,7 @@ public:
     void chunk_layers(const std::vector<int>& tokens) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
-                std::string& err) override;
+                std::string& err, float* shared_out = nullptr) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
@@ -139,6 +139,7 @@ private:
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
         int layer = -1;                          // whose (the tier's layer)
         std::vector<prefill::PeerShare*> peer_shares;
+        std::vector<void*> tree_done_evs;
         void* peer_stream = nullptr;
         std::thread cpu_thread;
         void join() {
@@ -187,7 +188,9 @@ private:
     bool can_tree_reduce(const std::vector<int>& peers, int T) const;
     bool ensure_tree_events(int card, std::string& err);
     bool launch_peer_reduce_tree(int buf, const std::vector<int>& tree_peers, int T, float* acc_dst,
-                                 void*& root_done_ev, std::string& err);
+                                 std::vector<void*>& done_evs, std::string& err,
+                                 std::vector<void*>* rx_done_evs = nullptr);
+    bool wants_ahead(int T) const;
     std::vector<int> peer_order(int tl, int card) const;
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
@@ -196,7 +199,7 @@ private:
     bool wait_cpu_rows(std::string& err);
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
-                    void* input_ready_event = nullptr);
+                    void* input_ready_event = nullptr, const void* xq_main = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err);
     void plan_peer();
     bool start_ahead();
@@ -207,7 +210,7 @@ private:
     bool can_issue_next(int max_layer = -1) const;
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
-                      std::string& err, cudaEvent_t input_ready);
+                      std::string& err, cudaEvent_t input_ready, float* shared_out = nullptr);
     cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
@@ -335,7 +338,7 @@ private:
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
     static constexpr int kTreeMaxSlices = 8;
-    static constexpr int kTreeBanksPerCard = 2;   // max incoming edges per binary tree node
+    static constexpr int kTreeBanksPerCard = 8;   // ring steps (up to 7 peers) or binary tree incoming edges
     static constexpr int kTreeRing = 4;           // 4-layer event ring so host never resets an in-flight event
     std::vector<int> tree_ev_dev_;
     std::vector<std::vector<cudaEvent_t>> tree_ev_;  // [card][ring * kTreeBanksPerCard * kTreeMaxSlices + bank * kTreeMaxSlices + s]
