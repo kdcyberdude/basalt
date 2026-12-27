@@ -182,7 +182,12 @@ private:
     bool start_peer(int il, int card, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h, const float*& peer_acc,
                     void* stream, std::string& err, void* input_ready_event = nullptr, bool allow_reduce = true,
-                    const void* xq_main = nullptr);
+                    const void* xq_main = nullptr, bool keep_on_peer = false,
+                    prefill::PeerShare* xq_src_peer = nullptr);
+    bool can_tree_reduce(const std::vector<int>& peers, int T) const;
+    bool ensure_tree_events(int card, std::string& err);
+    bool launch_peer_reduce_tree(int buf, const std::vector<int>& tree_peers, int T, float* acc_dst,
+                                 void*& root_done_ev, std::string& err);
     std::vector<int> peer_order(int tl, int card) const;
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
@@ -329,6 +334,11 @@ private:
     std::vector<const uint8_t*> primed_;
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
+    static constexpr int kTreeMaxSlices = 8;
+    static constexpr int kTreeBanksPerCard = 2;   // max incoming edges per binary tree node
+    static constexpr int kTreeRing = 4;           // 4-layer event ring so host never resets an in-flight event
+    std::vector<int> tree_ev_dev_;
+    std::vector<std::vector<cudaEvent_t>> tree_ev_;  // [card][ring * kTreeBanksPerCard * kTreeMaxSlices + bank * kTreeMaxSlices + s]
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

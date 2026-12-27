@@ -50,6 +50,8 @@ void scale_inplace(float* x, int64_t n, float s, void* stream);
 /// the copy of the misses into `parts` cannot happen until the pool has produced them, and the kernel is
 /// then ordered behind that copy.  The CPU drain gets shorter and the token does not move.
 void add_inplace(float* dst, const float* src, int64_t n, void* stream);
+/// Vectorized float4 `dst[i] += src[i]` (works across UVA P2P pointers as well as local device buffers).
+void add_inplace_vec4(float* dst, const float* src, int64_t n, void* stream);
 
 /// `y[i] = f16(x[i])`, round-to-nearest-even, using the shared conversion in `f16_bits.hpp`.
 void f32_to_f16_bulk(const float* x, uint16_t* y, int64_t n, void* stream);

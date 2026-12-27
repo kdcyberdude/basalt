@@ -173,8 +173,10 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         ok = ok && cudaStreamCreateWithFlags(&m->s_stage, cudaStreamNonBlocking) == cudaSuccess &&
              cudaStreamCreateWithFlags(&m->s_prod, cudaStreamNonBlocking) == cudaSuccess &&
              cudaStreamCreateWithFlags(&m->s_out, cudaStreamNonBlocking) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&m->s_act, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_xin, cudaEventDisableTiming) == cudaSuccess &&
-             cudaEventCreateWithFlags(&m->ev_acc_out, cudaEventDisableTiming) == cudaSuccess;
+             cudaEventCreateWithFlags(&m->ev_acc_out, cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&m->ev_act_pull, cudaEventDisableTiming) == cudaSuccess;
         for (int b = 0; ok && b < d.stage_bufs; ++b)
             ok = ok && cudaEventCreateWithFlags(&m->ev_staged[(size_t) b], cudaEventDisableTiming) == cudaSuccess &&
                  cudaEventCreateWithFlags(&m->ev_free[(size_t) b], cudaEventDisableTiming) == cudaSuccess;
@@ -279,7 +281,7 @@ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
                     void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event,
-                    const void* xq_main) {
+                    const void* xq_main, PeerShare* xq_src_peer) {
     Impl& m = *m_;
     const Dims& d = m.d;
     int prepared = m.prepared;
@@ -303,7 +305,8 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     int32_t* tok = m.tok_h[s];
     int32_t* pair = m.pair_h[s];
     int32_t* bounds = m.bounds_h[s];
-    bool all_pairs = reduce && reduce->w_main && reduce->acc_dst && reduce->w_count > 0 && reduce->w_count <= d.max_rows;
+    const bool keep_on_peer = reduce && reduce->keep_on_peer;
+    bool all_pairs = reduce && reduce->w_main && (keep_on_peer || reduce->acc_dst) && reduce->w_count > 0 && reduce->w_count <= d.max_rows;
     if (all_pairs && n_tokens > 0 && (int) m.tok_stamp.size() < n_tokens) m.tok_stamp.assign((size_t) n_tokens, 0u);
     struct Cut {
         int64_t r0 = 0, rows = 0, max_rows = 0;
@@ -401,7 +404,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         err = "peer share: out of memory for peer activations";
         return false;
     }
-    const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes);
+    const bool use_reduce = all_pairs && (keep_on_peer ? r > 0 : r > n_tokens) && n_tokens > 0 && m.ensure_reduce(acc_bytes);
     const int nonreduce_bufs = (!use_reduce && r > 0) ? m.ensure_nonreduce_out() : d.bufs;
     if (use_reduce) {
         reduce->active = true;
@@ -410,42 +413,62 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     const int64_t w_count = use_reduce ? reduce->w_count : 0;
     float* const acc_dst = use_reduce ? reduce->acc_dst : nullptr;
     if (r > 0) {   // the layer's activations to the peer directly (P2P) or via mapped host memory
-        const core::OnDevice od(m.main);
+        const bool pull_from_peer = xq_src_peer != nullptr && xq_src_peer != this && xq_src_peer->peer_act_ptr() != nullptr &&
+                                    xq_src_peer->peer_act_ready_event() != nullptr &&
+                                    core::can_access_peer(m.peer, xq_src_peer->peer_device());
         cudaError_t me = cudaSuccess;
         auto take = [&](cudaError_t e) { if (e != cudaSuccess && me == cudaSuccess) me = e; };
-        cudaEvent_t ready_ev = (cudaEvent_t) input_ready_event;
-        if (!ready_ev) {
-            take(cudaEventRecord(m.ev_x, (cudaStream_t) main_stream));
-            ready_ev = m.ev_x;
-        }
-        take(cudaStreamWaitEvent(m.s_main, ready_ev, 0));
-        take(cudaStreamWaitEvent(m.s_rows, ready_ev, 0));
-        take(cudaStreamWaitEvent(m.s_main, m.ev_xin, 0));
-        if (use_reduce) {
-            if (m.p2p_m2p)
-                take(cudaMemcpyPeerAsync(m.w_dev, m.peer, reduce->w_main, m.main, (size_t) w_count * 4, m.s_main));
-            else
-                take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));
-        }
-        if (xq_main != nullptr && m.p2p_m2p) {
-            take(cudaMemcpyPeerAsync(m.d_act, m.peer, xq_main, m.main, act_copy, m.s_main));
-        } else {
-            // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
-            const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
-            const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
-            uint8_t* const act_dst = (uint8_t*) (m.p2p_m2p ? m.d_act : m.hxq);
-            const cudaMemcpyKind act_kind = m.p2p_m2p ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
-            for (int64_t r0 = 0; r0 < n_tokens; r0 += kQuantRows) {
-                const int64_t nr = std::min<int64_t>(kQuantRows, n_tokens - r0);
-                mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr, m.s_main);
-                take(cudaGetLastError());
-                take(cudaMemcpy2DAsync(act_dst + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
-                                       (size_t) nr * bb, kb, act_kind, m.s_main));
+        {
+            const core::OnDevice od(m.main);
+            cudaEvent_t ready_ev = (cudaEvent_t) input_ready_event;
+            if (!ready_ev) {
+                take(cudaEventRecord(m.ev_x, (cudaStream_t) main_stream));
+                ready_ev = m.ev_x;
             }
+            take(cudaStreamWaitEvent(m.s_main, ready_ev, 0));
+            take(cudaStreamWaitEvent(m.s_rows, ready_ev, 0));
+            take(cudaStreamWaitEvent(m.s_main, m.ev_xin, 0));
+            if (use_reduce) {
+                if (m.p2p_m2p)
+                    take(cudaMemcpyPeerAsync(m.w_dev, m.peer, reduce->w_main, m.main, (size_t) w_count * 4, m.s_main));
+                else
+                    take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));
+            }
+            if (!pull_from_peer) {
+                if (xq_main != nullptr && m.p2p_m2p) {
+                    take(cudaMemcpyPeerAsync(m.d_act, m.peer, xq_main, m.main, act_copy, m.s_main));
+                } else {
+                    // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
+                    const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
+                    const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
+                    uint8_t* const act_dst = (uint8_t*) (m.p2p_m2p ? m.d_act : m.hxq);
+                    const cudaMemcpyKind act_kind = m.p2p_m2p ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+                    for (int64_t r0 = 0; r0 < n_tokens; r0 += kQuantRows) {
+                        const int64_t nr = std::min<int64_t>(kQuantRows, n_tokens - r0);
+                        mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr, m.s_main);
+                        take(cudaGetLastError());
+                        take(cudaMemcpy2DAsync(act_dst + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
+                                               (size_t) nr * bb, kb, act_kind, m.s_main));
+                    }
+                }
+            }
+            take(cudaEventRecord(m.ev_xq, m.s_main));
+            const cudaError_t q = cudaStreamQuery(m.s_main);
+            if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
         }
-        take(cudaEventRecord(m.ev_xq, m.s_main));
-        const cudaError_t q = cudaStreamQuery(m.s_main);
-        if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
+        if (pull_from_peer && me == cudaSuccess) {
+            {
+                const core::OnDevice op(m.peer);
+                take(cudaStreamWaitEvent(m.s_act, (cudaEvent_t) xq_src_peer->peer_act_ready_event(), 0));
+                take(cudaStreamWaitEvent(m.s_act, m.ev_xin, 0));
+                take(cudaMemcpyPeerAsync(m.d_act, m.peer, xq_src_peer->peer_act_ptr(), xq_src_peer->peer_device(),
+                                         act_copy, m.s_act));
+                take(cudaEventRecord(m.ev_act_pull, m.s_act));
+                const cudaError_t q = cudaStreamQuery(m.s_act);
+                if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
+            }
+            if (me == cudaSuccess) xq_src_peer->wait_act_reader((void*) m.ev_act_pull);
+        }
         if (me != cudaSuccess) {
             err = std::string("peer share: ") + cudaGetErrorString(me);
             return false;
@@ -464,8 +487,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             for (size_t i = groups[gi].i0; i < groups[gi].i1; ++i) blobs[gi].emplace_back(experts[i].blob, experts[i].on_peer);
         }
     }
+    const bool pulled_act = r > 0 && xq_src_peer != nullptr && xq_src_peer != this &&
+                            xq_src_peer->peer_act_ptr() != nullptr && xq_src_peer->peer_act_ready_event() != nullptr &&
+                            core::can_access_peer(m.peer, xq_src_peer->peer_device());
     Impl* w = &m;
-    m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, nonreduce_bufs, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
+    m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, keep_on_peer, pulled_act, nonreduce_bufs, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
             groups = std::move(groups), sbs = std::move(sbs), blobs = std::move(blobs)] {
         Impl& m = *w;
         const Dims& d = m.d;
@@ -481,6 +507,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.note_err(cudaStreamWaitEvent(ps, m.ev_out[0], 0));
             }
             m.note_err(cudaStreamWaitEvent(ps, m.ev_xq, 0));
+            if (pulled_act) m.note_err(cudaStreamWaitEvent(ps, m.ev_act_pull, 0));
             if (!m.p2p_m2p) {
                 if (use_reduce) m.note_err(cudaMemcpyAsync(m.w_dev, m.hw, (size_t) w_count * 4, cudaMemcpyHostToDevice, ps));
                 if (act_copy > 0) m.note_err(cudaMemcpyAsync(m.d_act, m.hxq, act_copy, cudaMemcpyHostToDevice, ps));
@@ -564,38 +591,40 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             const core::OnDevice op(m.peer);
             m.note_err(cudaEventRecord(m.ev_done[0], ps));
             m.flush_stream(ps);
-            m.note_err(cudaStreamWaitEvent(so, m.ev_done[0], 0));
-            if (m.p2p_p2m) {
-                m.note_err(cudaMemcpyPeerAsync(acc_dst, m.main, m.d_acc, m.peer, acc_bytes, so));
-                m.note_err(cudaEventRecord(m.ev_acc_out, so));
-                m.flush_stream(so);
-                m.note_err(cudaGetLastError());
-                const core::OnDevice om(m.main);
-                m.note_err(cudaStreamWaitEvent(mr, m.ev_acc_out, 0));
-            } else {
-                // Keep D2H -> copy_from_mapped chunks small (~1024 rows) so return pipelining starts early even when
-                // launch_rows is wide.
-                const int64_t ret_rows = std::min<int64_t>(d.launch_rows, 1024);
-                for (int64_t t0 = 0; t0 < n_tokens; t0 += ret_rows) {
-                    const int b = (int) (m.launch++ % (uint64_t) d.bufs);
-                    const int64_t nt = std::min<int64_t>(ret_rows, n_tokens - t0);
-                    const size_t bytes = (size_t) nt * (size_t) d.n_embd * 4;
-                    m.note_err(cudaStreamWaitEvent(so, m.ev_rows[b], 0));
-                    m.note_err(cudaMemcpyAsync(m.hrows[b], m.d_acc + (size_t) t0 * (size_t) d.n_embd, bytes,
-                                               cudaMemcpyDeviceToHost, so));
-                    m.note_err(cudaEventRecord(m.ev_out[b], so));
+            if (!keep_on_peer) {
+                m.note_err(cudaStreamWaitEvent(so, m.ev_done[0], 0));
+                if (m.p2p_p2m) {
+                    m.note_err(cudaMemcpyPeerAsync(acc_dst, m.main, m.d_acc, m.peer, acc_bytes, so));
+                    m.note_err(cudaEventRecord(m.ev_acc_out, so));
                     m.flush_stream(so);
-                    const core::OnDevice om(m.main);
-                    m.note_err(cudaStreamWaitEvent(mr, m.ev_out[b], 0));
-                    kernels::copy_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, m.hrows[b],
-                                              (int64_t) (bytes / 4), mr);
                     m.note_err(cudaGetLastError());
-                    m.note_err(cudaEventRecord(m.ev_rows[b], mr));
-                    m.flush_stream(mr);
+                    const core::OnDevice om(m.main);
+                    m.note_err(cudaStreamWaitEvent(mr, m.ev_acc_out, 0));
+                } else {
+                    // Keep D2H -> copy_from_mapped chunks small (~1024 rows) so return pipelining starts early even when
+                    // launch_rows is wide.
+                    const int64_t ret_rows = std::min<int64_t>(d.launch_rows, 1024);
+                    for (int64_t t0 = 0; t0 < n_tokens; t0 += ret_rows) {
+                        const int b = (int) (m.launch++ % (uint64_t) d.bufs);
+                        const int64_t nt = std::min<int64_t>(ret_rows, n_tokens - t0);
+                        const size_t bytes = (size_t) nt * (size_t) d.n_embd * 4;
+                        m.note_err(cudaStreamWaitEvent(so, m.ev_rows[b], 0));
+                        m.note_err(cudaMemcpyAsync(m.hrows[b], m.d_acc + (size_t) t0 * (size_t) d.n_embd, bytes,
+                                                   cudaMemcpyDeviceToHost, so));
+                        m.note_err(cudaEventRecord(m.ev_out[b], so));
+                        m.flush_stream(so);
+                        const core::OnDevice om(m.main);
+                        m.note_err(cudaStreamWaitEvent(mr, m.ev_out[b], 0));
+                        kernels::copy_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, m.hrows[b],
+                                                  (int64_t) (bytes / 4), mr);
+                        m.note_err(cudaGetLastError());
+                        m.note_err(cudaEventRecord(m.ev_rows[b], mr));
+                        m.flush_stream(mr);
+                    }
+                    m.note_err(cudaEventRecord(m.ev_acc_out, so));
+                    m.flush_stream(so);
+                    m.note_err(cudaGetLastError());
                 }
-                m.note_err(cudaEventRecord(m.ev_acc_out, so));
-                m.flush_stream(so);
-                m.note_err(cudaGetLastError());
             }
         } else {
             const core::OnDevice op(m.peer);
@@ -607,10 +636,12 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             }
             m.note_err(cudaGetLastError());
         }
-        const core::OnDevice od(m.main);
-        m.note_err(cudaEventRecord(m.ev_end, mr));
-        m.flush_stream(mr);
-        m.note_err(cudaGetLastError());
+        if (!(use_reduce && keep_on_peer)) {
+            const core::OnDevice od(m.main);
+            m.note_err(cudaEventRecord(m.ev_end, mr));
+            m.flush_stream(mr);
+            m.note_err(cudaGetLastError());
+        }
     });
     return true;
 }
@@ -634,5 +665,27 @@ bool PeerShare::join(void* stream, std::string& err) {
 
 void* PeerShare::done_event() const { return m_ ? (void*) m_->ev_end : nullptr; }
 bool PeerShare::p2p_active() const { return m_ && m_->p2p_m2p; }
+int PeerShare::peer_device() const { return m_ ? m_->peer : -1; }
+const void* PeerShare::peer_act_ptr() const { return m_ ? m_->d_act : nullptr; }
+void* PeerShare::peer_act_ready_event() const { return m_ ? (void*) m_->ev_xq : nullptr; }
+void PeerShare::wait_act_reader(void* ev) {
+    if (!m_ || !ev) return;
+    const core::OnDevice od(m_->main);
+    (void) cudaStreamWaitEvent(m_->s_main, (cudaEvent_t) ev, 0);
+}
+float* PeerShare::peer_acc_ptr() const { return m_ ? m_->d_acc : nullptr; }
+void* PeerShare::peer_acc_ready_event() const { return m_ ? (void*) m_->ev_done[0] : nullptr; }
+void* PeerShare::peer_acc_consumed_event() const { return m_ ? (void*) m_->ev_acc_out : nullptr; }
+void* PeerShare::peer_out_stream() const { return m_ ? (void*) m_->s_out : nullptr; }
+bool PeerShare::drain_submit(std::string& err) {
+    m_->drain();
+    if (m_->err != cudaSuccess) {
+        const cudaError_t e = m_->err;
+        m_->err = cudaSuccess;
+        err = std::string("peer share: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
 
 }  // namespace basalt::prefill

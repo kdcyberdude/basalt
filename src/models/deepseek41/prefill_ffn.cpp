@@ -5,6 +5,15 @@ namespace basalt::models::deepseek41 {
 
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
+    for (size_t c = 0; c < tree_ev_.size(); ++c) {
+        if (c < tree_ev_dev_.size() && tree_ev_dev_[c] >= 0 && !tree_ev_[c].empty()) {
+            core::OnDevice od(tree_ev_dev_[c]);
+            for (cudaEvent_t ev : tree_ev_[c])
+                if (ev) cudaEventDestroy(ev);
+        }
+    }
+    tree_ev_.clear();
+    tree_ev_dev_.clear();
     for (auto& p : stq_peers_)
         if (p) p->close();
     (void) stop_prefetch();

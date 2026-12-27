@@ -90,8 +90,8 @@ struct PeerShare::Impl {
     cudaStream_t s_main = nullptr, s_rows = nullptr;
     cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_end = nullptr, ev_rows[kMaxBufs] = {};
     // second card
-    cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
-    cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
+    cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr, s_act = nullptr;
+    cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr, ev_act_pull = nullptr;
     cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
     cudaEvent_t ev_staged[kMaxStageBufs] = {}, ev_free[kMaxStageBufs] = {};
     uint8_t* stage[kMaxStageBufs] = {};

@@ -61,6 +61,15 @@ __global__ void add_kernel(float* __restrict__ dst, const float* __restrict__ sr
     if (i < n) dst[i] += src[i];
 }
 
+__global__ void add_vec4_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const float4 a = dst[i];
+        const float4 b = src[i];
+        dst[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = f16_from_f32(x[i]);
@@ -162,6 +171,21 @@ void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
     add_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);
     check_launch("add_inplace");
     sync_if_needed(stream, "add_inplace");
+}
+
+void add_inplace_vec4(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if ((n & 3) == 0 && (((uintptr_t) dst) & 15) == 0 && (((uintptr_t) src) & 15) == 0) {
+        const int64_t n4 = n / 4;
+        int64_t blocks = (n4 + THREADS - 1) / THREADS;
+        if (blocks > 512) blocks = 512;
+        add_vec4_kernel<<<(unsigned) blocks, THREADS, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<float4*>(dst), reinterpret_cast<const float4*>(src), n4);
+        check_launch("add_inplace_vec4");
+        sync_if_needed(stream, "add_inplace_vec4");
+    } else {
+        add_inplace(dst, src, n, stream);
+    }
 }
 
 void f32_to_f16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {

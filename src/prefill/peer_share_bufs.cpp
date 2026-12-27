@@ -169,7 +169,7 @@ bool PeerShare::Impl::ensure_act_dev(size_t need) {
 bool PeerShare::Impl::ensure_reduce(size_t need) {
     if (need == 0) return false;
     if (d_acc_fixed) return d_acc != nullptr && d_acc_bytes >= need;
-    if (d_acc && d_acc_bytes >= need && (!d.reduce_primary || d_acc_bytes < need + (64ull << 20))) return true;
+    if (d_acc && d_acc_bytes >= need && (!d.reduce_primary || d_acc_bytes < need + (192ull << 20))) return true;
     if (d.reduce_primary && d_acc_bytes < need) free_extra_stage();
     drain();
     const core::OnDevice od(peer);
@@ -282,9 +282,9 @@ PeerShare::Impl::~Impl() {
     }
     if (peer >= 0) {
         const core::OnDevice od(peer);
-        for (cudaStream_t s : {s_stage, s_prod, s_out})
+        for (cudaStream_t s : {s_stage, s_prod, s_out, s_act})
             if (s) (void) cudaStreamQuery(s);
-        for (cudaStream_t s : {s_stage, s_prod, s_out})
+        for (cudaStream_t s : {s_stage, s_prod, s_out, s_act})
             if (s) cudaStreamSynchronize(s);
     }
     if (main >= 0) {
@@ -294,10 +294,11 @@ PeerShare::Impl::~Impl() {
     }
     if (peer >= 0) {
         const core::OnDevice od(peer);
-        for (cudaStream_t s : {s_stage, s_prod, s_out})
+        for (cudaStream_t s : {s_stage, s_prod, s_out, s_act})
             if (s) cudaStreamDestroy(s);
         if (ev_xin) cudaEventDestroy(ev_xin);
         if (ev_acc_out) cudaEventDestroy(ev_acc_out);
+        if (ev_act_pull) cudaEventDestroy(ev_act_pull);
         for (int k = d.stage_bufs; k < stage_count; ++k) {
             if (stage[k]) cudaFree(stage[k]);
             if (w_ptrs[k]) cudaFree(w_ptrs[k]);

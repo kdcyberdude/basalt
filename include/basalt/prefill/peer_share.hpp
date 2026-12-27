@@ -102,6 +102,7 @@ public:
         const float* w_main = nullptr;            ///< main card: routing weights indexed by Expert::pair
         int64_t w_count = 0;                      ///< floats in w_main (<= Dims::max_rows)
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
+        bool keep_on_peer = false;                ///< keep reduced [n_tokens, n_embd] in peer d_acc for multi-peer P2P tree-reduce
         bool active = false;                      ///< out: true when this run uses peer-side reduction
     };
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
@@ -120,7 +121,7 @@ public:
     /// `reduce->acc_dst` when peer reduction activates. False only on a bad argument.
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
              std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr,
-             const void* xq_main = nullptr);
+             const void* xq_main = nullptr, PeerShare* xq_src_peer = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
@@ -128,6 +129,24 @@ public:
     void* done_event() const;
     /// True when verified main-to-peer P2P transfers are active (false on the mapped-host fallback).
     bool p2p_active() const;
+    /// Device index of the second card (-1 before open).
+    int peer_device() const;
+    /// Peer-side quantized activation buffer [n_tokens, n_embd] (valid after `run` for P2P broadcast to other peers).
+    const void* peer_act_ptr() const;
+    /// Event recorded when `peer_act_ptr()` has landed on this peer (opaque cudaEvent_t).
+    void* peer_act_ready_event() const;
+    /// Orders this peer's next activation overwrite behind `ev` (e.g. a downstream peer finishing its P2P pull).
+    void wait_act_reader(void* ev);
+    /// Peer-side FP32 reduction buffer [n_tokens, n_embd] (valid after a `run` with `Reduce::active`).
+    float* peer_acc_ptr() const;
+    /// Peer-side event recorded on the compute stream when `peer_acc_ptr()` is ready (opaque cudaEvent_t).
+    void* peer_acc_ready_event() const;
+    /// Peer-side event that the next `run` waits on before clearing `peer_acc_ptr()` (opaque cudaEvent_t).
+    void* peer_acc_consumed_event() const;
+    /// Peer-side return stream (opaque cudaStream_t) used to run P2P tree-reduce hops without stalling compute/staging.
+    void* peer_out_stream() const;
+    /// Waits for the worker thread to finish enqueueing the last `run`'s CUDA work (does not sync GPU) and checks errors.
+    bool drain_submit(std::string& err);
 
 private:
     struct Impl;
