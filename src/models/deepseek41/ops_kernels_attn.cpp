@@ -230,7 +230,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 ba.row_local[row0[i] + t] = (uint8_t) t;
             }
         }
-        sparse_mqa_batch(ba, kMaxT, mws_, stream);
+        sparse_mqa_batch(ba, std::min(m_.batch_rows(), 32), mws_, stream);
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};

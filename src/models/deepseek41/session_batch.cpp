@@ -267,13 +267,28 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
             EngramArgs ea;
             ea.n_embd = (int) n;
-            for (int i = 0; i < v.n; ++i) {
-                Session* s = seg(i);
-                if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
-                if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
-                                         s->ekv_on(k, (int) card)))
-                    return fail("layer " + std::to_string(il) + " has no Engram tensors");
-                engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
+            const WindowRows& wr = *rows_[card];
+            if (v.n > 1 && !m_.adapters() && k < wr.batch_erow_h.size() && wr.batch_erow_h[k] && wr.batch_ekv) {
+                const size_t row_floats = (size_t) en.hash.n_cols() * 256;
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = seg(i);
+                    if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                    std::memcpy(wr.batch_erow_h[k] + row0(i) * row_floats, s->erow_h_[k],
+                                (size_t) rows(i) * row_floats * sizeof(float));
+                }
+                const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+                if (!kvw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                dense_f32(*kvw, wr.batch_erow_d[k], q8_, wr.batch_ekv, (int) row_floats, (int) (5 * n), R, st);
+                engram_apply(wr.batch_ekv, (const float*) gw->ptr, nullptr, R, ea, x_, st);
+            } else {
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = seg(i);
+                    if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                    if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
+                                             s->ekv_on(k, (int) card)))
+                        return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                    engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
+                }
             }
         }
         if (drafter_) {

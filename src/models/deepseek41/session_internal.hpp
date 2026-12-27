@@ -81,6 +81,10 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
+    // Batched Engram staging (one mapped host row buffer per Engram layer + shared projected KV buffer)
+    // so multi-session batch windows project all R rows in a single dense_f32 pass instead of v.n serial passes.
+    std::vector<float*> batch_erow_h, batch_erow_d;
+    float* batch_ekv = nullptr;
     // host, on the first card's: the drafter's feature rows on their way to it
     float *h_feat = nullptr, *h_dfeat = nullptr;
     // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else

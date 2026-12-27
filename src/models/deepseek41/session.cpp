@@ -208,7 +208,18 @@ bool Session::init_card(int card, std::string& err) {
             ok = w->buf(kv, 5 * n * W) && w->buf(q, kernels::native_q8_1_bytes((int) cols, W));
             w->ekv.push_back(kv);
             w->eq8.push_back(q);
+            float* bh = nullptr;
+            float* bd = nullptr;
+            ok = ok && cudaHostAlloc((void**) &bh, cols * (size_t) B * sizeof(float),
+                                     cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
+            if (ok) {
+                w->host_allocs.push_back(bh);
+                ok = cudaHostGetDevicePointer((void**) &bd, bh, 0) == cudaSuccess;
+            }
+            w->batch_erow_h.push_back(bh);
+            w->batch_erow_d.push_back(bd);
         }
+        if (ok && !en.layers.empty()) ok = w->buf(w->batch_ekv, 5 * n * (size_t) B);
         uint8_t* q8 = nullptr;
         ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
         w->q8 = q8;

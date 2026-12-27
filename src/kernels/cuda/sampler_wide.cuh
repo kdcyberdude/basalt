@@ -232,11 +232,25 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         const int* qi = p.q_ids + (size_t) t * p.q_n;
         const int qn = p.q_n < kWideMaxQ ? p.q_n : kWideMaxQ;
         const int* irow = ids + (size_t) t * n_vocab;
+        __shared__ int s_qi[kWideMaxQ];
+        __shared__ unsigned s_bloom[64];   // 2048-bit exact-membership prefilter (zero false negatives)
+        for (int b = (int) threadIdx.x; b < 64; b += 32) s_bloom[b] = 0u;
+        __syncwarp();
+        for (int j = (int) threadIdx.x; j < qn; j += 32) {
+            const int id = qi[j];
+            s_qi[j] = id;
+            const unsigned h = (unsigned) id & 2047u;
+            atomicOr(&s_bloom[h >> 5], 1u << (h & 31));
+        }
+        __syncwarp();
         for (int i = lo; i < hi; ++i) {
             const int v = irow[i];
             if (v == d) r.dpos = i;
-            for (int j = 0; j < qn; ++j)
-                if (qi[j] == v) { r.qpos_arr[j] = i; break; }
+            const unsigned h = (unsigned) v & 2047u;
+            if (s_bloom[h >> 5] & (1u << (h & 31))) {
+                for (int j = 0; j < qn; ++j)
+                    if (s_qi[j] == v) { r.qpos_arr[j] = i; break; }
+            }
         }
     }
 }
@@ -270,10 +284,22 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         if (qd > 0.0 && r.dpos < r.n_keep && (pd >= qd || (double) keep * qd < pd)) {
             pick_id = irow[r.dpos];
         } else {
+            // Cache per-proposal (pos, qp, overlap) once to avoid re-reading er[pos] and re-dividing during binary search.
+            int l_pos[kWideMaxQ];
+            double l_qp[kWideMaxQ];
+            double l_ov[kWideMaxQ];
             double overlap = 0.0;
             for (int j = 0; j < qn; ++j) {
                 const int pos = r.qpos_arr[j];
-                if (pos >= 0 && pos < r.n_keep) overlap += fmin(er[pos] / r.total2, (double) qp[j]);
+                l_pos[j] = pos;
+                l_qp[j] = (double) qp[j];
+                if (pos >= 0 && pos < r.n_keep) {
+                    const double ov = fmin(er[pos] / r.total2, l_qp[j]);
+                    l_ov[j] = ov;
+                    overlap += ov;
+                } else {
+                    l_ov[j] = 0.0;
+                }
             }
             const double mass = 1.0 - overlap;
             if (mass > 0.0) {
@@ -283,8 +309,8 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                     const int clo = min(r.n_keep, c * C);
                     double ov = 0.0;
                     for (int j = 0; j < qn; ++j) {
-                        const int pos = r.qpos_arr[j];
-                        if (pos >= 0 && pos < clo) ov += fmin(er[pos] / r.total2, (double) qp[j]);
+                        const int pos = l_pos[j];
+                        if (pos >= 0 && pos < clo) ov += l_ov[j];
                     }
                     return pre[(size_t) t * kWideChunks + c] / r.total2 - ov;
                 };
@@ -296,12 +322,24 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                 }
                 double cum = cum_before_chunk(lo_c);
                 const int ilo = min(r.n_keep, lo_c * C), ihi = min(r.n_keep, ilo + C);
+                // Filter proposals landing inside [ilo, ihi) once, preserving original j-order.
+                int ck_pos[kWideMaxQ];
+                double ck_qp[kWideMaxQ];
+                int n_ck = 0;
+                for (int j = 0; j < qn; ++j) {
+                    const int pos = l_pos[j];
+                    if (pos >= ilo && pos < ihi) {
+                        ck_pos[n_ck] = pos;
+                        ck_qp[n_ck] = l_qp[j];
+                        ++n_ck;
+                    }
+                }
                 int last_i = -1;
                 for (int i = ilo; i < ihi; ++i) {
                     const double pi_v = er[i] / r.total2;
                     double qi_v = 0.0;
-                    for (int j = 0; j < qn; ++j)
-                        if (r.qpos_arr[j] == i) { qi_v = (double) qp[j]; break; }
+                    for (int k = 0; k < n_ck; ++k)
+                        if (ck_pos[k] == i) { qi_v = ck_qp[k]; break; }
                     const double rv = fmax(pi_v - qi_v, 0.0);
                     if (rv <= 0.0) continue;
                     cum += rv;
