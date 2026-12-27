@@ -49,13 +49,25 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
+    const int base = t * n_rows;
     float v[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) v[k] = k < n_rows ? r.p[t * n_rows + k][i] : 0.f;
+    for (int k = 0; k < 8; ++k) {
+        if (k < n_rows) {
+            const int idx = base + k;
+            const uint32_t kind = (r.kind[idx >> 2] >> ((idx & 3) * 2)) & 3u;
+            const float* ptr = kind == 0u ? (r.dev_rows + (size_t) idx * n)
+                             : kind == 1u ? (r.host_rows + (size_t) idx * n)
+                                          : r.zero_row;
+            v[k] = ptr[i];
+        } else {
+            v[k] = 0.f;
+        }
+    }
     float s = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k)
-        if (k < n_rows) s += w[t * n_rows + k] * v[k];
+        if (k < n_rows) s += w[base + k] * v[k];
     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
 }
 

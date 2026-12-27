@@ -15,7 +15,8 @@
 namespace basalt::models::deepseek41 {
 
 constexpr int kMaxT = 8;                ///< tokens per call (a session's own window)
-constexpr int kMaxRows = 64;            ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
+constexpr int kMaxRows = 160;           ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
+constexpr int kMaxSegs = 64;            ///< maximum ragged segments in one batch window (matches kernels::kWindowSegsMax)
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxT, kMaxRows); }
 constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); the last kRopeDim dims are rotated
@@ -69,9 +70,9 @@ void rope_freq_table(const RopeParams& p, float* out);
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream);
 
-/// Per-segment ring buffers for ragged multi-segment kv_window_batch (1..kMaxRows rows).
+/// Per-segment ring buffers for ragged multi-segment kv_window_batch (1..kMaxRows rows, 1..kMaxSegs segments).
 struct KvWindowBatch {
-    uint8_t* ring[kMaxRows] = {};                      ///< per-segment ring pointer
+    uint8_t* ring[kMaxSegs] = {};                      ///< per-segment ring pointer
     uint8_t row_seg[kMaxRows] = {};                    ///< segment index of row r
 };
 static_assert(sizeof(KvWindowBatch) <= 4096, "KvWindowBatch must fit comfortably in CUDA kernel parameter space");

@@ -79,8 +79,7 @@ __device__ __forceinline__ void finalize_batch_argmax(const float (&sv)[kDsparkM
                                                       int warp, int lane, int32_t* __restrict__ dtok_batch,
                                                       int tok_stride, int step_i, FusedMarkovWs* __restrict__ ws,
                                                       bool& last) {
-    if (warp < n_slots) {
-        const int s = warp;
+    for (int s = warp; s < n_slots; s += 8) {
         float bvs = lane < 8 ? sv[s][lane] : -INFINITY;
         int bis = lane < 8 ? si[s][lane] : 0x7fffffff;
 #pragma unroll
@@ -100,23 +99,24 @@ __device__ __forceinline__ void finalize_batch_argmax(const float (&sv)[kDsparkM
         last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
-    if (!last || warp >= n_slots) return;
+    if (!last) return;
     __threadfence();
-    const int s = warp;
-    float bvs = -INFINITY;
-    int bis = 0x7fffffff;
-    for (int b = lane; b < (int) gridDim.x; b += 32) {
-        const float v_b = *(volatile float*) &ws->val[s][b];
-        const int i_b = *(volatile int32_t*) &ws->idx[s][b];
-        if (argmax_better(v_b, i_b, bvs, bis)) bvs = v_b, bis = i_b;
-    }
+    for (int s = warp; s < n_slots; s += 8) {
+        float bvs = -INFINITY;
+        int bis = 0x7fffffff;
+        for (int b = lane; b < (int) gridDim.x; b += 32) {
+            const float v_b = *(volatile float*) &ws->val[s][b];
+            const int i_b = *(volatile int32_t*) &ws->idx[s][b];
+            if (argmax_better(v_b, i_b, bvs, bis)) bvs = v_b, bis = i_b;
+        }
 #pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bvs, o);
-        const int oi = __shfl_down_sync(0xffffffffu, bis, o);
-        if (argmax_better(ov, oi, bvs, bis)) bvs = ov, bis = oi;
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bvs, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bis, o);
+            if (argmax_better(ov, oi, bvs, bis)) bvs = ov, bis = oi;
+        }
+        if (lane == 0) dtok_batch[(size_t) s * tok_stride + step_i + 1] = bis == 0x7fffffff ? 0 : bis;
     }
-    if (lane == 0) dtok_batch[(size_t) s * tok_stride + step_i + 1] = bis == 0x7fffffff ? 0 : bis;
 }
 
 void check_cuda(const char* what) {

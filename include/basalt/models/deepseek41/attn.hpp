@@ -31,7 +31,8 @@ constexpr int kAttnGroupIn = kAttnHeads * kAttnHeadDim / kAttnGroups;   ///< 409
 constexpr int kAttnOutRank = 1024;                     ///< per group
 constexpr int kAttnWindow = 128;
 constexpr int kAttnMaxTokens = 8;                      ///< tokens of a sparse_mqa call (a session's window)
-constexpr int kAttnMaxRows = 64;                       ///< rows of q_latent, q_heads and attn_out (a batch window's)
+constexpr int kAttnMaxRows = 160;                      ///< rows of q_latent, q_heads and attn_out (a batch window's)
+constexpr int kAttnMaxSegs = 64;                       ///< maximum ragged segments in sparse_mqa_batch
 constexpr int kAttnChunk = 64;                         ///< keys per partial-attention block
 
 // ---- RoPE -------------------------------------------------------------------------------------------------------
@@ -146,7 +147,7 @@ struct MqaBatchArgs {
     RopeTable rope;
     float* out = nullptr;                              ///< [n_rows][64][512] (may be null if xq_out set)
     void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
-    MqaBatchSeg seg[kAttnMaxRows];
+    MqaBatchSeg seg[kAttnMaxSegs];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
 };

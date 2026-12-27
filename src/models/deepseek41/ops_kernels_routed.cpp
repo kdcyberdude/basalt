@@ -46,7 +46,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         const int64_t pgroups = split_peers
-            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 20)
+            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 64)
             : core::policy::peer_groups(T);
         if (split_peers) {
             for (int c = 0; c < n_peers; ++c) {
@@ -368,12 +368,15 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the sum goes out now, behind the word the host writes once the CPU's and the second cards' rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
+    rp.dev_rows = ex_rows_;
+    rp.host_rows = d_rows_;
+    rp.zero_row = tier_->zero_row();
     for (int r = 0; r < T * K; ++r) {
         const int u = uidx[r];
         const bool peer_p2p = lk.peer[u] && (split_peers ? (u_pcard[u] >= 0 && tier_->peers()[(size_t) u_pcard[u]]->p2p_output())
                                                          : p2p_direct);
-        rp.p[r] = (lk.dev[u] || peer_p2p) ? ex_rows_ + (size_t) r * n
-                                          : lk.dropped[u] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        const uint8_t kind = (lk.dev[u] || peer_p2p) ? 0u : (lk.dropped[u] ? 2u : 1u);
+        rp.set(r, kind);
     }
     if (p2p_join) {
         if (split_peers) {

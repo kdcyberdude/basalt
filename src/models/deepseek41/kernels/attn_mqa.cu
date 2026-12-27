@@ -805,7 +805,7 @@ void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
 
 void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void* stream) {
     if (a.n_rows < 1 || a.n_rows > kAttnMaxRows) throw std::invalid_argument("sparse_mqa_batch: n_rows");
-    if (a.n_segs < 1 || a.n_segs > kAttnMaxRows) throw std::invalid_argument("sparse_mqa_batch: n_segs");
+    if (a.n_segs < 1 || a.n_segs > kAttnMaxSegs) throw std::invalid_argument("sparse_mqa_batch: n_segs");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa_batch: n_sel");
     if (a.win_cap < 1 || a.pos_stride < 1 || ws_cap < 1) throw std::invalid_argument("sparse_mqa_batch: bad stride/cap");
     if (!a.out && !a.xq_out) throw std::invalid_argument("sparse_mqa_batch: null outputs");

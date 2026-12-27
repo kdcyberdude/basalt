@@ -48,10 +48,18 @@ struct RowPtrs {
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
                            const float* add = nullptr);
 
-/// Row pointers of a window: token t's k-th routed expert is p[t * n_rows + k] (a window of up to kWindowRowPtrs entries).
-constexpr int kWindowRowPtrs = 512;
+/// Compact row-source descriptor of a window: each entry r = t * n_rows + k selects one of 3 bases via 2 bits in
+/// `kind` (0 = dev_rows + r * n, 1 = host_rows + r * n, 2 = zero_row). Fits 1,280 entries (160 rows x 8) in 344 bytes.
+constexpr int kWindowRowPtrs = 1280;
 struct WindowRowPtrs {
-    const float* p[kWindowRowPtrs];
+    const float* dev_rows = nullptr;
+    const float* host_rows = nullptr;
+    const float* zero_row = nullptr;
+    uint8_t kind[(kWindowRowPtrs + 3) / 4] = {};
+
+    void set(int r, uint8_t src_kind) {
+        kind[r >> 2] = (uint8_t) ((kind[r >> 2] & ~(3u << ((r & 3) * 2))) | ((src_kind & 3u) << ((r & 3) * 2)));
+    }
 };
 
 /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the

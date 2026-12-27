@@ -16,7 +16,7 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-constexpr int kMaxGroupPairs = 256;
+constexpr int kMaxGroupPairs = 512;
 constexpr int kDownBlks2304 = 2304 / kMxfp4BlockElems;   // 72
 
 struct Q81 {
@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(32) k_moe_group_warp(const int32_t* ids, int p
 }
 
 // Single-block expert grouping for pairs <= kMaxGroupPairs via bitonic sort in shared memory.
-__global__ void __launch_bounds__(256) k_moe_group_block(const int32_t* ids, int pairs, int k,
+__global__ void __launch_bounds__(512) k_moe_group_block(const int32_t* ids, int pairs, int k,
                                                          const int32_t* live, int live_stride,
                                                          MoeGroupWs* __restrict__ ws) {
     kernels::pdl_wait();
@@ -512,7 +512,7 @@ void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* li
         kernels::launch_pdl(k_moe_group_warp, dim3(1), dim3(32), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
                             live_stride, ws);
     } else {
-        kernels::launch_pdl(k_moe_group_block, dim3(1), dim3(256), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
+        kernels::launch_pdl(k_moe_group_block, dim3(1), dim3(512), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
                             live_stride, ws);
     }
     check_cuda("dspark_moe_group");

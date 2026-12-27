@@ -112,7 +112,7 @@ void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* po
                      const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream) {
     if (n_rows < 1 || n_rows > kMaxRows) throw std::invalid_argument("kv_window_batch: bad row count");
     for (int r = 0; r < n_rows; ++r) {
-        if (batch.row_seg[r] >= kMaxRows || batch.ring[batch.row_seg[r]] == nullptr)
+        if (batch.row_seg[r] >= kMaxSegs || batch.ring[batch.row_seg[r]] == nullptr)
             throw std::invalid_argument("kv_window_batch: bad segment ring");
     }
     kv_window_batch_kernel<<<n_rows, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, batch,
