@@ -80,6 +80,23 @@ struct PeerArm {
     }
 };
 
+struct PeerArmAll {
+    static constexpr int kMax = 8;
+    core::PeerExperts* peers[kMax] = {};
+    int count = 0;
+    void add(core::PeerExperts* p) {
+        if (p && count < kMax) peers[count++] = p;
+    }
+    void disarm(int i) {
+        if (i >= 0 && i < count) peers[i] = nullptr;
+    }
+    ~PeerArmAll() {
+        std::string e;
+        for (int i = 0; i < count; ++i)
+            if (peers[i]) peers[i]->raise(0, nullptr, nullptr, e);
+    }
+};
+
 // A window's plan: the distinct experts of its rows, each with the rows it computes.
 struct WindowPlan {
     unsigned long long ptr[core::ExpertTier::kMaxK];

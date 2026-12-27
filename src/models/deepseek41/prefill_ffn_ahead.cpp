@@ -315,10 +315,47 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             }
         }
     }
-    // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
-    std::vector<int> peer;
-    if (active_share(tl)) {
+    // the second cards': each peer takes its own resident experts, plus RAM experts where that prices lower
+    const int nc = share_count();
+    std::vector<std::vector<int>> peers_by_card((size_t) std::max(nc, 1));
+    bool any_peer = false;
+    if (tier_ && tier_->peer_split().on() && nc > 1) {
+        std::vector<int> ram;
+        std::vector<int64_t> p_rows((size_t) nc, 0);
+        for (int e : used) {
+            if (stays[(size_t) e]) continue;
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            if (src.peer) {
+                const int hc = tier_->home_card(tl, e);
+                if (hc >= 0 && hc < nc && share_at(hc)) {
+                    peers_by_card[(size_t) hc].push_back(e);
+                    p_rows[(size_t) hc] += (int64_t) by[(size_t) e].size();
+                    stays[(size_t) e] = 1;
+                    any_peer = true;
+                }
+            } else if (src.pinned) {
+                ram.push_back(e);
+            }
+        }
+        // Distribute RAM experts evenly across main and peers on medium short prompts (T >= 128).
+        if (T >= 128 && !ram.empty()) {
+            std::reverse(ram.begin(), ram.end());
+            int rr = 0;
+            // Give half of RAM experts to peers (round-robin across peer cards) and half to main card.
+            const size_t peer_ram = ram.size() * (size_t) nc / (size_t) (nc + 1);
+            for (size_t i = 0; i < peer_ram; ++i) {
+                const int c = (rr++) % nc;
+                if (share_at(c)) {
+                    peers_by_card[(size_t) c].push_back(ram[i]);
+                    p_rows[(size_t) c] += (int64_t) by[(size_t) ram[i]].size();
+                    stays[(size_t) ram[i]] = 1;
+                    any_peer = true;
+                }
+            }
+        }
+    } else if (active_share(tl)) {
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
+        const int card = (tier_ && !tier_->shares().empty()) ? tier_->peer_card_index(tl) : 0;
         std::vector<int> ram;
         int64_t main_rows = 0, peer_rows = 0;
         double main_bytes = 0;
@@ -327,7 +364,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             const int64_t c = (int64_t) by[(size_t) e].size();
             if (src.peer) {
-                peer.push_back(e);
+                peers_by_card[(size_t) card].push_back(e);
                 peer_rows += c;
             } else if (src.pinned) {
                 ram.push_back(e);
@@ -340,21 +377,42 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         std::vector<int64_t> ram_rows;
         for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
-        peer.insert(peer.end(), ram.begin(), ram.begin() + take);
-        for (int e : peer) stays[(size_t) e] = 1;
+        peers_by_card[(size_t) card].insert(peers_by_card[(size_t) card].end(), ram.begin(), ram.begin() + take);
+        for (int e : peers_by_card[(size_t) card]) stays[(size_t) e] = 1;
+        any_peer = !peers_by_card[(size_t) card].empty();
     }
-    if (cpu.pair.empty() && peer.empty()) return true;
+    if (cpu.pair.empty() && !any_peer) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
-    if (!peer.empty()) {
-        const int card = (tier_ && !tier_->shares().empty()) ? tier_->peer_card_index(tl) : 0;
-        if (!start_peer(il, card, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event))
-            return false;
-        s.peer = true;
-        s.layer = tl;
-        s.peer_share = share_at(card);
-        s.peer_stream = stream;
+    if (any_peer) {
+        int owner_c = -1;
+        int64_t owner_rows = -1;
+        for (int c = 0; c < nc; ++c) {
+            if (peers_by_card[(size_t) c].empty()) continue;
+            int64_t rsum = 0;
+            for (int e : peers_by_card[(size_t) c]) rsum += (int64_t) by[(size_t) e].size();
+            if (rsum > owner_rows) {
+                owner_rows = rsum;
+                owner_c = c;
+            }
+        }
+        auto launch_short = [&](int c, bool allow_red) -> bool {
+            if (c < 0 || c >= nc || peers_by_card[(size_t) c].empty()) return true;
+            const float* acc = nullptr;
+            if (!start_peer(il, c, T, x, w, by, peers_by_card[(size_t) c], at, at, map_h, acc, stream, err,
+                            input_ready_event, allow_red))
+                return false;
+            if (acc) s.peer_acc = acc;
+            s.peer = true;
+            s.layer = tl;
+            s.peer_shares.push_back(share_at(c));
+            s.peer_stream = stream;
+            return true;
+        };
+        if (owner_c >= 0 && !launch_short(owner_c, /*allow_red=*/true)) return false;
+        for (int c = 0; c < nc; ++c)
+            if (c != owner_c && !launch_short(c, /*allow_red=*/false)) return false;
     }
     s.cpu_at = at;
     for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
@@ -386,7 +444,10 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     }
     if (s.peer) {
         s.peer = false;
-        if (!active_share(s.layer)->join(stream, err)) return false;
+        auto shares = std::move(s.peer_shares);
+        s.peer_shares.clear();
+        for (prefill::PeerShare* sh : shares)
+            if (sh && !sh->join(stream, err)) return false;
     }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;

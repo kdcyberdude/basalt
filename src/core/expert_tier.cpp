@@ -837,7 +837,15 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
         bool every = true;
         for (int k : per) every = every && k > 0;
-        if (every) split_ = core::policy::split_homes(per);
+        if (every) {
+            std::vector<double> bw(per.size(), 0.0);
+            for (size_t c = 0; c < per.size() && c < peers_.size(); ++c) {
+                const int pdev = peers_[c]->device();
+                for (size_t i = 1; i < s_.gpus.cards.size(); ++i)
+                    if (s_.gpus.cards[i].device == pdev) bw[c] = s_.gpus.cards[i].info.mem_gbps;
+            }
+            split_ = core::policy::split_homes(per, bw);
+        }
     }
     fill_share_rates();
     return true;

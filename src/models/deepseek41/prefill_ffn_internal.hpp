@@ -135,10 +135,10 @@ private:
         CpuRows cpu;
         bool cpu_err = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
-        bool peer = false;                       // the second card took a share
+        bool peer = false;                       // one or more peer cards took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
-        int layer = -1;                          // whose (the tier's layer): the share of that card joins it
-        prefill::PeerShare* peer_share = nullptr;
+        int layer = -1;                          // whose (the tier's layer)
+        std::vector<prefill::PeerShare*> peer_shares;
         void* peer_stream = nullptr;
         std::thread cpu_thread;
         void join() {
@@ -146,9 +146,11 @@ private:
         }
         ~Share() {
             join();
-            if (peer && peer_share) {
+            if (peer) {
                 std::string ignored;
-                (void) peer_share->join(peer_stream, ignored);
+                for (prefill::PeerShare* sh : peer_shares)
+                    if (sh) (void) sh->join(peer_stream, ignored);
+                peer_shares.clear();
                 peer = false;
             }
         }

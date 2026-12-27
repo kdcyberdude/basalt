@@ -266,6 +266,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.range = pack_.experts_range;
     if (cards() == 1) {
         s.gpus = gpus_;
+        s.peer_split = (gpus_.mode == program::GpuMode::Peer && gpus_.cards.size() >= 3);
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
         s.gpus.mode = program::GpuMode::One;
         s.gpus.cards.push_back({});
