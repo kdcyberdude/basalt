@@ -401,6 +401,20 @@ void Session::lend_tiers(uint64_t need_bytes) {
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
+    // Release the idle cached short-prompt workspace (~1 GiB) before growing KV caches when free VRAM drops below
+    // kShortMargin, preventing multi-slot KV growth from thrashing the VRAM expert tier or starving decode/sampler.
+    if (m_.shared_prefill()) {
+        uint64_t need_all = 0;
+        for (int c = 0; c < nc_; ++c) need_all += op_[(size_t) c]->kv_growth(positions);
+        if (need_all > 0) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (core::device_memory(m_.card_device(0), free_b, total_b, why) &&
+                free_b < need_all + prefillp::kShortMargin) {
+                release_short_prompt();
+            }
+        }
+    }
     for (int c = 0; c < nc_; ++c)
         if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
     return true;
@@ -511,11 +525,21 @@ void Session::close_prompt_path(bool reset_prompt) {
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
     if (short_prompt_) {
-        if (prefill_) prefill_->close_split_shares();
-        for (int c = 0; c < nc_; ++c) {
-            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
+        bool keep_short = true;
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (core::device_memory(m_.card_device(0), free_b, total_b, why) &&
+            free_b < prefillp::kShortMargin + t->free_floor()) {
+            keep_short = false;
         }
-        return;
+        if (keep_short) {
+            if (prefill_) prefill_->close_split_shares();
+            for (int c = 0; c < nc_; ++c) {
+                if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
+            }
+            return;
+        }
+        short_prompt_ = false;
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

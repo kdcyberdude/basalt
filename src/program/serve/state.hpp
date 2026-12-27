@@ -514,7 +514,7 @@ public:
     virtual bool slots_share_prefixes() const { return slots_copy_checkpoints(); }
     int64_t prefix_min() const {
         return o.batch > 1 && o.prompt_cache > 1 && slots_share_prefixes()
-            ? std::max(o.prompt_cache_root, basalt::model::flag_default::prompt_cache_root) : 0;
+            ? (o.prompt_cache_root > 0 ? o.prompt_cache_root : basalt::model::flag_default::prompt_cache_root) : 0;
     }
     /// Free a held prompt handle on the input thread and queue its partial-slot owner handoff for the main loop.
     void prompt_free_input(const std::string& line);
