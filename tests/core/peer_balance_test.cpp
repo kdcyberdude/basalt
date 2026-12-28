@@ -146,6 +146,72 @@ int main() {
     CHECK(peer_groups(3, 1.0 / 3.0) == 16);
     CHECK(peer_groups(6, 1.0 / 3.0) == 24);
 
+    // 6. place_fast_stripe + compact_peer_split_fast_stripe: exact slot conservation, Tier-A/B separation,
+    //    strictly increasing peer ordinals, and 1-to-1 256-byte VRAM cap compliance across variable-sized STQ blobs.
+    {
+        const int nl = 20, ne = 384;
+        std::vector<std::vector<uint64_t>> rbytes((size_t) nl, std::vector<uint64_t>((size_t) ne, 0));
+        std::vector<int> off((size_t) nl, 97);
+        std::vector<float> lw((size_t) nl, 1.0f);
+        for (int l = 0; l < nl; ++l) {
+            off[(size_t) l] = 86 + (l % 22);
+            lw[(size_t) l] = 0.8f + 0.02f * (float) l;
+            for (int r = 0; r < ne; ++r) {
+                // Realistic STQ-2.750bpw mixed expert sizes (9.5..13.5 MiB), slightly larger at hot ranks.
+                const uint64_t base_b = (r < 64) ? (12ull << 20) : (r < 200 ? (11ull << 20) : (10ull << 20));
+                rbytes[(size_t) l][(size_t) r] = base_b + ((uint64_t) ((l * 37 + r * 13) % 7) << 18) + 128;
+            }
+        }
+        const std::vector<uint64_t> room = {31ull << 30, 23ull << 30};
+        const std::vector<uint64_t> reserve = {1ull << 30, 1ull << 30};
+        const std::vector<double> bw = {1515.0, 917.0};
+        const std::vector<uint8_t> fast_mask = {1, 0};
+        for (double share : {0.35, 0.50, 0.60}) {
+            const PeerSplit sp = compact_peer_split_fast_stripe(rbytes, off, room, reserve, bw, fast_mask, share, lw, ne);
+            CHECK(sp.on() && sp.non_uniform() && sp.fast_striped());
+            CHECK(sp.fast_card_mask == fast_mask);
+            std::vector<uint64_t> used(2, 0);
+            std::vector<int> card_cnt(2, 0);
+            for (int l = 0; l < nl; ++l) {
+                const int lead = off[(size_t) l];
+                const int fn = sp.fast_slots(l);
+                const int np = sp.layer_slots(l);
+                CHECK(fn > 0 && np > fn && lead + np <= ne);
+                int expect_ps = 0, n_peer = 0, n_ram = 0, n_hot_ram = 0, n_hot_fast = 0;
+                for (int r = 0; r < ne; ++r) {
+                    int ps = -1;
+                    const Place pl = place_fast_stripe(lead, fn, np, sp.fast_stripe_share, r, ps, false);
+                    if (pl == Place::Peer) {
+                        CHECK(ps == expect_ps++);
+                        const int c = sp.card_of(l, ps);
+                        CHECK(c == 0 || c == 1);
+                        // Tier A (ps < fn) strictly on fast card 0; Tier B (ps >= fn) strictly on slow card 1.
+                        CHECK(ps < fn ? c == 0 : c == 1);
+                        if (r < lead + fn) { CHECK(c == 0); ++n_hot_fast; }
+                        else { CHECK(c == 1 && r < lead + np); }
+                        const uint64_t b = (rbytes[(size_t) l][(size_t) r] + 255) / 256 * 256;
+                        used[(size_t) c] += b;
+                        ++card_cnt[(size_t) c];
+                        ++n_peer;
+                    } else {
+                        CHECK(pl == Place::Ram && ps == -1);
+                        if (r < lead + fn) ++n_hot_ram;
+                        else CHECK(r >= lead + np);
+                        ++n_ram;
+                    }
+                }
+                CHECK(n_peer == np && n_hot_fast == fn && n_hot_ram == lead && n_ram == ne - np);
+            }
+            CHECK(card_cnt[0] == sp.card_total[0] && card_cnt[1] == sp.card_total[1]);
+            CHECK(used[0] + 64 <= room[0] - reserve[0]);
+            CHECK(used[1] + 64 <= room[1] - reserve[1]);
+        }
+        // Boundary: no fast cards returns empty split cleanly.
+        const PeerSplit none =
+            compact_peer_split_fast_stripe(rbytes, off, room, reserve, bw, {0, 0}, 0.50, lw, ne);
+        CHECK(!none.on());
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "peer_balance_test: %d failure(s)\n", g_fail);
         return 1;

@@ -149,7 +149,30 @@ core::policy::PeerSplit ExpertTier::peer_compact_split(OpenProbe& p, const std::
         const uint64_t fetch_need_c = fast_link ? (2ull * p.max_blob) : 0ull;
         fetch_res[c] = base_res[c] + fetch_need_c;
     }
+    double fast_stripe = 0.0;
+    if (const char* env = std::getenv("BASALT_FAST_PEER_STRIPE")) {
+        char* end = nullptr;
+        const double v = std::strtod(env, &end);
+        if (end != env) fast_stripe = std::clamp(v, 0.0, 0.90);
+    }
+    const double main_gbps = !s_.gpus.cards.empty() ? s_.gpus.cards[0].info.mem_gbps : 0.0;
+    std::vector<uint8_t> fast_mask(eff_room.size(), 0);
+    bool any_fast = false;
+    if (allow_non_uniform && fast_stripe > 0.0 && main_gbps > 0.0 && peer_bw_.size() == eff_room.size()) {
+        for (size_t c = 0; c < eff_room.size(); ++c) {
+            const bool fast_link = (c >= card_rates_.size() || link0 <= 0.0 || card_rates_[c].link1 >= 0.70 * link0);
+            if (fast_link && peer_bw_[c] >= 0.85 * main_gbps) {
+                fast_mask[c] = 1;
+                any_fast = true;
+            }
+        }
+    }
     auto pick = [&](const std::vector<uint64_t>& res) {
+        if (allow_non_uniform && any_fast) {
+            core::policy::PeerSplit fs = core::policy::compact_peer_split_fast_stripe(
+                p.ranked_bytes, rank_offset, eff_room, res, peer_bw_, fast_mask, fast_stripe, s_.layer_weights, n_expert_);
+            if (fs.on()) return fs;
+        }
         return allow_non_uniform
                    ? core::policy::compact_peer_split_non_uniform(p.ranked_bytes, rank_offset, eff_room, res, peer_bw_,
                                                                   s_.layer_weights, n_expert_)
@@ -576,7 +599,19 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             cur_ram = next_ram;
         }
         uint64_t new_cold = 0;
-        if (compact_split.non_uniform()) {
+        if (compact_split.fast_striped()) {
+            for (int l = 0; l < n_layers_; ++l) {
+                const int lead_l = off[(size_t) l];
+                const int fn_l = compact_split.fast_slots(l);
+                const int np_l = compact_split.layer_slots(l);
+                for (int r = 0; r < n_expert_; ++r) {
+                    int ps = -1;
+                    if (core::policy::place_fast_stripe(lead_l, fn_l, np_l, compact_split.fast_stripe_share, r, ps,
+                                                        homes_.main > 0) == core::policy::Place::Ram)
+                        new_cold += blob_bytes_at(l, ranked(l, r));
+                }
+            }
+        } else if (compact_split.non_uniform()) {
             for (int l = 0; l < n_layers_; ++l) {
                 const int lead_l = off[(size_t) l];
                 const int np_l = compact_split.layer_slots(l);
@@ -868,6 +903,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                           "non-uniform peer split: %lld total peer slots (%.1f avg/layer, range %d-%d across %d layers)",
                           (long long) split_.layer_lo.back(), (double) split_.layer_lo.back() / (double) n_layers_,
                           lo_p, hi_p, n_layers_);
+        if (split_.fast_striped()) {
+            int fast_sum = 0;
+            for (int l = 0; l < n_layers_; ++l) fast_sum += split_.fast_slots(l);
+            basalt::log::info(s_.area.c_str(),
+                              "fast-peer hot striping: share=%.2f, %d Tier-A fast slots (%.1f avg/layer), %d Tier-B slow slots",
+                              split_.fast_stripe_share, fast_sum, (double) fast_sum / (double) n_layers_,
+                              split_.layer_lo.back() - fast_sum);
+        }
     }
     basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",

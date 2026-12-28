@@ -301,9 +301,9 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 // KernelOps::ensure_positions).
 uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
                                         const ModelSession* const* idle, int n_idle) {
-    if (prompt_tokens <= 0 || idle == nullptr || n_idle <= 0 || m_.shared_prefill()) return 0;
+    if (prompt_tokens <= prefillp::kShortChunk || idle == nullptr || n_idle <= 0 || m_.shared_prefill()) return 0;
     // Only preempt unripe (<15s) idle slots for genuinely cold prompts (where >= half the prompt is unread),
-    // never for warm Turn-2 / Pass-2 continuations whose siblings are about to resume milliseconds later.
+    // never for warm Turn-2 / Pass-2 continuations or short (<=512 tok) wrap-up reads whose siblings resume right away.
     if (positions > 0 && prompt_tokens * 2 < positions) return 0;
     constexpr uint64_t kKvHeadroomBytes = 160ull << 20;
     uint64_t want = 0;
@@ -343,7 +343,7 @@ void Session::kv_room_take() {
         if (!t || t->closed_wanted(0) == 0) continue;
         size_t free_b = 0, total_b = 0;
         if (t->partial_lend() && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
-            const uint64_t min_reclaim_free = std::max<uint64_t>(t->free_floor(), 128ull << 20) + (128ull << 20);
+            const uint64_t min_reclaim_free = std::max<uint64_t>(t->free_floor(), 128ull << 20) + (512ull << 20);
             if (free_b < min_reclaim_free) continue;
         }
         cudaDeviceSynchronize();

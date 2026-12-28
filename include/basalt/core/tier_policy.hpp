@@ -490,8 +490,15 @@ struct PeerSplit {
     std::vector<uint8_t> layer_card;   ///< [global_slot] card holding that global slot (non-uniform mode)
     std::vector<int32_t> layer_local;  ///< [global_slot] card-local slot index (non-uniform mode)
     std::vector<int> card_total;       ///< [card] total slots held on card c across all layers (non-uniform mode)
+    double fast_stripe_share = 0.0;    ///< >0: Tier-A hot ranks interleave main & fast peer cards at this share
+    std::vector<int> fast_per_layer;   ///< [layer] peer slots in [0, fast_per_layer[l]) held on fast peer cards
+    std::vector<uint8_t> fast_card_mask; ///< [card] 1 for equal-class fast peers eligible for Tier-A hot striping
     bool on() const { return !card.empty() || !layer_lo.empty(); }
     bool non_uniform() const { return !layer_lo.empty(); }
+    bool fast_striped() const { return fast_stripe_share > 0.0 && !fast_per_layer.empty(); }
+    int fast_slots(int layer) const {
+        return (layer >= 0 && (size_t) layer < fast_per_layer.size()) ? fast_per_layer[(size_t) layer] : 0;
+    }
     int total() const {
         if (!non_uniform()) return (int) card.size();
         const int nl = (int) layer_lo.size() - 1;
@@ -924,6 +931,279 @@ inline PeerSplit compact_peer_split_non_uniform(const std::vector<std::vector<ui
         for (size_t c = 0; c < nc; ++c) per_l[c] = per_cl[c][(size_t) l];
         const PeerSplit sl = split_homes(per_l, card_bw);
         for (uint8_t c : sl.card) {
+            s.layer_card.push_back(c);
+            s.layer_local.push_back(cursor[c]++);
+        }
+    }
+    s.card_total.assign(nc, 0);
+    s.per.assign(nc, 0);
+    for (size_t c = 0; c < nc; ++c) {
+        s.card_total[c] = (int) cursor[c];
+        s.per[c] = (int) cursor[c] / nl;
+    }
+    return s;
+}
+
+/// Rank placement for fast-peer hot striping (e.g., an equal-bandwidth 5090 peer alongside a 5090 main GPU, plus
+/// optional slower peers).
+/// - Tier A (`r in [0, lead + fast_n)`): interleaves `lead` main/RAM slots and `fast_n` fast-peer slots at `share`,
+///   assigning peer ordinals `0 .. fast_n - 1` in strictly ascending rank order.
+/// - Tier B (`r in [lead + fast_n, lead + peer_n)`): assigns remaining `peer_n - fast_n` cold GPU ranks to slower
+///   peer slots `fast_n .. peer_n - 1` (off the hot path).
+/// - Tier C (`r >= lead + peer_n`): cold RAM overflow.
+inline Place place_fast_stripe(int lead, int fast_n, int peer_n, double share, int r, int& peer_slot_out,
+                               bool main_homes = false) {
+    peer_slot_out = -1;
+    if (r < 0) return Place::Ram;
+    const int fn = std::clamp(fast_n, 0, std::max(0, peer_n));
+    const int tier_a = lead + fn;
+    if (fn > 0 && share > 0.0 && r < tier_a) {
+        const double p = std::clamp(share, 0.0, 1.0);
+        auto fast_upto = [&](int k) {
+            if (k <= 0) return 0;
+            const int want = (int) std::floor((double) k * p + 0.5);
+            const int lo = k > lead ? k - lead : 0;
+            return want < lo ? lo : want > fn ? fn : want;
+        };
+        const int u0 = fast_upto(r);
+        const int u1 = fast_upto(r + 1);
+        if (u1 > u0) {
+            peer_slot_out = u0;
+            return Place::Peer;
+        }
+        return main_homes ? Place::Main : Place::Ram;
+    }
+    if (r < lead) return main_homes ? Place::Main : Place::Ram;
+    if (r < lead + peer_n) {
+        peer_slot_out = r - lead;
+        return Place::Peer;
+    }
+    return Place::Ram;
+}
+
+/// Non-uniform per-layer compact PeerSplit with Tier-A fast-peer hot striping and Tier-B slow-peer relegation:
+/// fast peers (`fast_mask[c] != 0`) share the hottest `lead + fast_n` ranks with the main card at `stripe_share`,
+/// while slower peers (`fast_mask[c] == 0`) hold the colder GPU-resident ranks `[lead + fast_n, lead + peer_n)`.
+/// Every card is packed with exact 256-byte-aligned per-expert byte accounting (`used[c] <= room[c] - reserve[c] - read_past`).
+inline PeerSplit compact_peer_split_fast_stripe(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                                const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                                                const std::vector<uint64_t>& reserve, const std::vector<double>& card_bw,
+                                                const std::vector<uint8_t>& fast_mask, double stripe_share,
+                                                const std::vector<float>& layer_weights, int n_expert,
+                                                uint64_t read_past = 64) {
+    PeerSplit empty;
+    const size_t nc = room.size();
+    const int nl = (int) ranked_bytes.size();
+    if (nc < 2 || nc != reserve.size() || nc != fast_mask.size() || nl <= 0 || n_expert <= 0 || stripe_share <= 0.0)
+        return empty;
+    bool any_fast = false;
+    for (uint8_t f : fast_mask) any_fast = any_fast || (f != 0);
+    if (!any_fast) return empty;
+    std::vector<uint64_t> cap(nc, 0);
+    double sum_cap = 0.0;
+    for (size_t c = 0; c < nc; ++c) {
+        cap[c] = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+        if (cap[c] == 0) return empty;
+        sum_cap += (double) cap[c];
+    }
+    std::vector<int> off((size_t) nl, 0), max_l((size_t) nl, 0);
+    std::vector<double> lw((size_t) nl, 1.0);
+    int max_h = n_expert;
+    for (int l = 0; l < nl; ++l) {
+        off[(size_t) l] = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+        const int avail = std::min(n_expert, (int) ranked_bytes[(size_t) l].size()) - off[(size_t) l];
+        max_l[(size_t) l] = std::max(0, avail);
+        max_h = std::min(max_h, max_l[(size_t) l]);
+        if (l < (int) layer_weights.size() && layer_weights[(size_t) l] > 0.0f)
+            lw[(size_t) l] = 0.5 + 0.5 * (double) layer_weights[(size_t) l];
+    }
+    if (max_h < (int) nc) return empty;
+    auto build_layer_cards = [&](const std::vector<int>& per_l, std::vector<uint8_t>& cards_out, int& fast_n_out) {
+        std::vector<int> fast_per(nc, 0), slow_per(nc, 0);
+        int fn = 0, sn = 0;
+        for (size_t c = 0; c < nc; ++c) {
+            if (fast_mask[c]) { fast_per[c] = per_l[c]; fn += per_l[c]; }
+            else { slow_per[c] = per_l[c]; sn += per_l[c]; }
+        }
+        fast_n_out = fn;
+        cards_out.clear();
+        cards_out.reserve((size_t) (fn + sn));
+        if (fn > 0) {
+            const PeerSplit fs = split_homes(fast_per, card_bw);
+            for (uint8_t c : fs.card) cards_out.push_back(c);
+        }
+        if (sn > 0) {
+            const PeerSplit ss = split_homes(slow_per, card_bw);
+            for (uint8_t c : ss.card) cards_out.push_back(c);
+        }
+    };
+    std::vector<uint8_t> tmp_cards;
+    auto eval_layer = [&](int l, const std::vector<int>& per_l, std::vector<uint64_t>& out_c) {
+        out_c.assign(nc, 0);
+        int fn = 0;
+        build_layer_cards(per_l, tmp_cards, fn);
+        const int np = (int) tmp_cards.size();
+        const int lead = off[(size_t) l];
+        const auto& rb = ranked_bytes[(size_t) l];
+        for (int r = 0; r < lead + np; ++r) {
+            int ps = -1;
+            if (place_fast_stripe(lead, fn, np, stripe_share, r, ps) == Place::Peer) {
+                const uint8_t c = tmp_cards[(size_t) ps];
+                const uint64_t b = rb[(size_t) r];
+                out_c[c] += (b + 255) / 256 * 256;
+            }
+        }
+    };
+    auto eval_uniform = [&](const std::vector<int>& per, std::vector<uint64_t>& used_out) -> bool {
+        int sum = 0;
+        for (int p : per) sum += p;
+        if (sum <= 0 || sum > max_h) return false;
+        used_out.assign(nc, 0);
+        std::vector<uint64_t> lb(nc, 0);
+        for (int l = 0; l < nl; ++l) {
+            eval_layer(l, per, lb);
+            for (size_t c = 0; c < nc; ++c) used_out[c] += lb[c];
+        }
+        for (size_t c = 0; c < nc; ++c)
+            if (used_out[c] > cap[c]) return false;
+        return true;
+    };
+    auto prop_per = [&](int H) {
+        std::vector<int> per(nc, 1);
+        int rem = H - (int) nc;
+        std::vector<double> frac(nc, 0.0);
+        for (size_t c = 0; c < nc; ++c) {
+            const double exact = (double) rem * ((double) cap[c] / sum_cap);
+            const int add = (int) std::floor(exact);
+            per[c] += add;
+            frac[c] = exact - (double) add;
+        }
+        int sum = 0;
+        for (int p : per) sum += p;
+        while (sum < H) {
+            size_t best = 0;
+            for (size_t c = 1; c < nc; ++c)
+                if (frac[c] > frac[best]) best = c;
+            ++per[best];
+            frac[best] = -1.0;
+            ++sum;
+        }
+        return per;
+    };
+    std::vector<int> best_per;
+    std::vector<uint64_t> best_used, tmp_used;
+    int lo = (int) nc, hi = max_h;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        std::vector<int> per = prop_per(mid);
+        if (eval_uniform(per, tmp_used)) {
+            best_per = std::move(per);
+            best_used = tmp_used;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (best_per.empty()) return empty;
+    int cur_sum = 0;
+    for (int p : best_per) cur_sum += p;
+    while (cur_sum < max_h) {
+        std::vector<size_t> order(nc);
+        for (size_t c = 0; c < nc; ++c) order[c] = c;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return (cap[a] - best_used[a]) > (cap[b] - best_used[b]);
+        });
+        bool added = false;
+        for (size_t c : order) {
+            std::vector<int> trial = best_per;
+            ++trial[c];
+            if (eval_uniform(trial, tmp_used)) {
+                best_per = std::move(trial);
+                best_used = tmp_used;
+                ++cur_sum;
+                added = true;
+                break;
+            }
+        }
+        if (!added) break;
+    }
+    std::vector<std::vector<int>> per_cl(nc, std::vector<int>((size_t) nl, 0));
+    std::vector<int> layer_sum((size_t) nl, 0);
+    for (size_t c = 0; c < nc; ++c) {
+        for (int l = 0; l < nl; ++l) {
+            per_cl[c][(size_t) l] = best_per[c];
+            layer_sum[(size_t) l] += best_per[c];
+        }
+    }
+    std::vector<std::vector<uint64_t>> lbytes((size_t) nl, std::vector<uint64_t>(nc, 0));
+    std::vector<uint64_t> used(nc, 0);
+    std::vector<int> per_l(nc, 0);
+    for (int l = 0; l < nl; ++l) {
+        for (size_t c = 0; c < nc; ++c) per_l[c] = per_cl[c][(size_t) l];
+        eval_layer(l, per_l, lbytes[(size_t) l]);
+        for (size_t c = 0; c < nc; ++c) used[c] += lbytes[(size_t) l][c];
+    }
+    std::vector<size_t> corder(nc);
+    std::vector<int> lorder((size_t) nl);
+    std::vector<uint64_t> trial_b(nc, 0);
+    for (;;) {
+        for (size_t c = 0; c < nc; ++c) corder[c] = c;
+        std::sort(corder.begin(), corder.end(), [&](size_t a, size_t b) {
+            const uint64_t ra = cap[a] > used[a] ? cap[a] - used[a] : 0;
+            const uint64_t rb = cap[b] > used[b] ? cap[b] - used[b] : 0;
+            return ra > rb;
+        });
+        for (int l = 0; l < nl; ++l) lorder[(size_t) l] = l;
+        std::sort(lorder.begin(), lorder.end(), [&](int a, int b) {
+            const double pa = lw[(size_t) a] / (double) (layer_sum[(size_t) a] + 1);
+            const double pb = lw[(size_t) b] / (double) (layer_sum[(size_t) b] + 1);
+            if (pa != pb) return pa > pb;
+            return a < b;
+        });
+        bool progressed = false;
+        for (size_t c : corder) {
+            if (cap[c] <= used[c]) continue;
+            for (int l : lorder) {
+                if (layer_sum[(size_t) l] >= max_l[(size_t) l]) continue;
+                for (size_t k = 0; k < nc; ++k) per_l[k] = per_cl[k][(size_t) l];
+                ++per_l[c];
+                eval_layer(l, per_l, trial_b);
+                bool fits = true;
+                for (size_t k = 0; k < nc; ++k) {
+                    const uint64_t next_u = used[k] - lbytes[(size_t) l][k] + trial_b[k];
+                    if (next_u > cap[k]) { fits = false; break; }
+                }
+                if (fits) {
+                    for (size_t k = 0; k < nc; ++k) {
+                        used[k] = used[k] - lbytes[(size_t) l][k] + trial_b[k];
+                        lbytes[(size_t) l][k] = trial_b[k];
+                    }
+                    ++per_cl[c][(size_t) l];
+                    ++layer_sum[(size_t) l];
+                    progressed = true;
+                    break;
+                }
+            }
+            if (progressed) break;
+        }
+        if (!progressed) break;
+    }
+    PeerSplit s;
+    s.fast_stripe_share = std::clamp(stripe_share, 0.0, 1.0);
+    s.fast_card_mask = fast_mask;
+    s.fast_per_layer.assign((size_t) nl, 0);
+    s.layer_lo.assign((size_t) nl + 1, 0);
+    for (int l = 0; l < nl; ++l) s.layer_lo[(size_t) l + 1] = s.layer_lo[(size_t) l] + layer_sum[(size_t) l];
+    const int tot = s.layer_lo.back();
+    s.layer_card.reserve((size_t) tot);
+    s.layer_local.reserve((size_t) tot);
+    std::vector<int32_t> cursor(nc, 0);
+    for (int l = 0; l < nl; ++l) {
+        for (size_t c = 0; c < nc; ++c) per_l[c] = per_cl[c][(size_t) l];
+        int fn = 0;
+        build_layer_cards(per_l, tmp_cards, fn);
+        s.fast_per_layer[(size_t) l] = fn;
+        for (uint8_t c : tmp_cards) {
             s.layer_card.push_back(c);
             s.layer_local.push_back(cursor[c]++);
         }

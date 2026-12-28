@@ -53,12 +53,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 const int np = peer_n(l);
                 const int hl_ram = split_.non_uniform() ? (n_expert_ - homes_.main - np - homes_.file) : homes_.ram;
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), hl_ram);
-                for (int s = 0; s < np; ++s) {
-                    if (split_.on() && (size_t) split_.card_of(l, s) != c) continue;   // another card's slot
-                    const int64_t sz = (peer_compact_ && has_per_expert(l))
-                                           ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
-                                           : (int64_t) s_.layers[(size_t) l].blob_bytes;
-                    sizes.push_back(sz);
+                if (peer_compact_ && split_.fast_striped() && has_per_expert(l)) {
+                    const int fn = split_.fast_slots(l);
+                    for (int r = 0; r < n_expert_; ++r) {
+                        int ps = -1;
+                        if (core::policy::place_fast_stripe(lead, fn, np, split_.fast_stripe_share, r, ps,
+                                                            homes_.main > 0) == core::policy::Place::Peer &&
+                            (size_t) split_.card_of(l, ps) == c)
+                            sizes.push_back((int64_t) blob_bytes_at(l, ranked(l, r)));
+                    }
+                } else {
+                    for (int s = 0; s < np; ++s) {
+                        if (split_.on() && (size_t) split_.card_of(l, s) != c) continue;   // another card's slot
+                        const int64_t sz = (peer_compact_ && has_per_expert(l))
+                                               ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
+                                               : (int64_t) s_.layers[(size_t) l].blob_bytes;
+                        sizes.push_back(sz);
+                    }
                 }
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
@@ -130,10 +141,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             hl.peer = peer_n(l);
             hl.ram = n_expert_ - hl.main - hl.peer - hl.file;
         }
+        const bool fast_str = peer_compact_ && split_.fast_striped();
+        if (fast_str) {
+            for (size_t c = 0; c < peers_.size() && c < split_.fast_card_mask.size(); ++c)
+                if (split_.fast_card_mask[c])
+                    peer_group_share[c] = std::max(peer_group_share[c], split_.fast_stripe_share);
+        }
+        const int lead_l = hl.main > 0 ? hl.main : std::min((int) base_n(l), hl.ram);
+        const int fn_l = fast_str ? split_.fast_slots(l) : 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(hl, hl.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
+            int fast_ps = -1;
+            const core::policy::Place pl =
+                fast_str ? core::policy::place_fast_stripe(lead_l, fn_l, hl.peer, split_.fast_stripe_share, r, fast_ps,
+                                                           hl.main > 0)
+                         : core::policy::place_of_rank(hl, hl.main > 0 ? 0 : (int) base_n(l), r, stripe_share);
+            switch (pl) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {

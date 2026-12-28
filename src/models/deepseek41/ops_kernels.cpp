@@ -400,7 +400,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         size_t free_b = 0, total_b = 0;
         if (!m_.shared_prefill() && tier_ &&
             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            free_b >= std::max<uint64_t>(tier_->free_floor(), 128ull << 20) + (128ull << 20)) {
+            free_b >= std::max<uint64_t>(tier_->free_floor(), 128ull << 20) + (512ull << 20)) {
             std::string e;
             cudaDeviceSynchronize();
             if (!tier_->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
@@ -493,10 +493,10 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         if (attempt == 1 && tier_ && tier_->partial_lend() && need > 0) {
             const int64_t before = tier_->slots();
             cudaDeviceSynchronize();
-            uint64_t lend_want = need + (128ull << 20);
+            uint64_t lend_want = need + (256ull << 20);
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < keep + need)
-                lend_want = (keep + need - free_b) + (128ull << 20);
+                lend_want = (keep + need - free_b) + (256ull << 20);
             if (tier_->lend(lend_want)) {
                 if (tier_->slots() < before) {
                     lent_here_ = true;

@@ -13,7 +13,11 @@ namespace basalt::program::serve {
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
-    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+    const int64_t base_want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+    const long long eff_max_new = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+    const int64_t decode_ahead =
+        (ppl == nullptr && eff_max_new > cap) ? std::min<int64_t>(eff_max_new, 256) : (int64_t) cap;
+    int64_t want = std::min<int64_t>(n + decode_ahead, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     int64_t prompt_tokens = 0;
     if (!rt_.pool_idle(b, b != 0).empty()) {
@@ -28,8 +32,12 @@ Flow SessionRequest::admit_room() {
         prompt_tokens = std::max<int64_t>(0, n - reused);
     }
     mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r =
+    basalt::model::Result r =
         batch ? rt_.pool_admit(b, want, prompt_tokens) : rt_.pool_back(b, want, b != 0, false, prompt_tokens);
+    if (r.status == basalt::model::Status::Refused && want > base_want) {
+        want = base_want;
+        r = batch ? rt_.pool_admit(b, want, prompt_tokens) : rt_.pool_back(b, want, b != 0, false, prompt_tokens);
+    }
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
