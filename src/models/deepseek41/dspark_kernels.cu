@@ -644,10 +644,9 @@ void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32
 
 namespace {
 
-constexpr int kSamplePerLane = 32;                                 // logits per lane, in registers
-constexpr int kSampleWarpSpan = 32 * kSamplePerLane;               // 1,024 logits per warp
-constexpr int kSampleWarps = 4;
-constexpr int kSampleBlockSpan = kSampleWarps * kSampleWarpSpan;   // 4,096 logits per block
+constexpr int kSampleThreads = 256;                                // 8 warps per block
+constexpr int kSamplePerThread = 16;                               // 16 coalesced logits per thread
+constexpr int kSampleBlockSpan = kSampleThreads * kSamplePerThread; // 4,096 logits per block
 constexpr int kSampleMaxBlocks = 64;                               // covers n_vocab <= 262,144
 
 __device__ __forceinline__ int ds_sample_k(int32_t top_k, int n_vocab) {
@@ -670,6 +669,87 @@ __device__ __forceinline__ void ds_warp_first(float& bv, int& bi) {
         const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
         ds_take_first(bv, bi, ov, oi);
     }
+}
+
+// Order-preserving uint32 key for logits strictly greater than -inf (NaN and -inf map to 0 = invalid;
+// -0.0f canonicalizes to +0.0f so exact float equality matches IEEE-754 ==).
+__device__ __forceinline__ uint32_t ds_float_to_ord(float f) {
+    if (!(f > __int_as_float(0xff800000))) return 0u;
+    uint32_t u = __float_as_uint(f);
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Descending Batcher bitonic sort of 256 elements across 256 threads (warp shuffles for stride < 32).
+template <typename T>
+__device__ __forceinline__ void ds_bitonic_sort_256_desc(T* smem, int tid) {
+    T val = smem[tid];
+    const int lane = tid & 31;
+    for (int size = 2; size <= 256; size <<= 1) {
+        const bool asc = ((tid & size) != 0);
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            if (stride >= 32) {
+                smem[tid] = val;
+                __syncthreads();
+                const T other = smem[tid ^ stride];
+                const bool take_lo = ((tid & stride) == 0) == asc;
+                val = take_lo ? (val < other ? val : other) : (val > other ? val : other);
+                __syncthreads();
+            } else {
+                const T other = __shfl_xor_sync(0xffffffffu, val, stride);
+                const bool take_lo = ((lane & stride) == 0) == asc;
+                val = take_lo ? (val < other ? val : other) : (val > other ? val : other);
+            }
+        }
+    }
+    smem[tid] = val;
+    __syncthreads();
+}
+
+__device__ __forceinline__ int ds_block_sum_256(int v, int* sm_w) {
+    const int lane = (int) (threadIdx.x & 31), warp = (int) (threadIdx.x >> 5);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (lane == 0) sm_w[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int x = lane < 8 ? sm_w[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) x += __shfl_xor_sync(0xffffffffu, x, off);
+        if (lane == 0) sm_w[0] = x;
+    }
+    __syncthreads();
+    const int tot = sm_w[0];
+    __syncthreads();
+    return tot;
+}
+
+__device__ __forceinline__ int ds_block_excl_scan_256(int v, int* sm_w, int& total) {
+    const int lane = (int) (threadIdx.x & 31), warp = (int) (threadIdx.x >> 5);
+    int inc = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int prev = __shfl_up_sync(0xffffffffu, inc, off);
+        if (lane >= off) inc += prev;
+    }
+    if (lane == 31) sm_w[warp] = inc;
+    __syncthreads();
+    if (warp == 0) {
+        const int wv = lane < 8 ? sm_w[lane] : 0;
+        int winc = wv;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int prev = __shfl_up_sync(0xffffffffu, winc, off);
+            if (lane >= off) winc += prev;
+        }
+        if (lane < 8) sm_w[lane] = winc - wv;
+        if (lane == 7) sm_w[8] = winc;
+    }
+    __syncthreads();
+    const int excl = sm_w[warp] + (inc - v);
+    total = sm_w[8];
+    __syncthreads();
+    return excl;
 }
 
 template <typename Sink>
@@ -717,45 +797,110 @@ __device__ __forceinline__ void dspark_sample_part_dev(const float* __restrict__
                                                        const DsparkDrawMeta* __restrict__ meta,
                                                        int2* __restrict__ cand, int blk_x) {
     const int k = ds_sample_k(meta->top_k, n_vocab);
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int tid = (int) threadIdx.x;
     const int blo = blk_x * kSampleBlockSpan;
-    const int lo = blo + warp * kSampleWarpSpan;
 
-    float s[kSamplePerLane];
+    // 1. Coalesced load of 16 logits/thread in strictly ascending id order per step j, tracking per-thread max.
+    uint32_t ords[kSamplePerThread];
+    uint32_t local_max = 0u;
 #pragma unroll
-    for (int j = 0; j < kSamplePerLane; ++j) {
-        const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? logits[v] : __int_as_float(0xff800000);
+    for (int j = 0; j < kSamplePerThread; ++j) {
+        const int v = blo + j * kSampleThreads + tid;
+        const uint32_t o = (v < n_vocab) ? ds_float_to_ord(logits[v]) : 0u;
+        ords[j] = o;
+        if (o > local_max) local_max = o;
     }
 
-    __shared__ int2 wl[kSampleWarps][kDsparkQMax];
-    float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
-    int prev_i = -1;
-    int i = 0;
-    for (; i < k; ++i) {
-        float b0 = __int_as_float(0xff800000), b1 = __int_as_float(0xff800000);
-        int i0 = n_vocab, i1 = n_vocab;
-#pragma unroll
-        for (int j = 0; j < kSamplePerLane; j += 2) {
-            const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
-            const float x0 = s[j], x1 = s[j + 1];
-            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
-            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
-        }
-        ds_take_first(b0, i0, b1, i1);
-        ds_warp_first(b0, i0);
-        if (i0 >= n_vocab) break;
-        if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
-        prev_v = b0;
-        prev_i = i0;
-    }
-    for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);
+    // 2. Pigeonhole lower bound: the k-th largest among the 256 thread maxima guarantees >= k elements in the
+    //    block are >= tau (expected ~73 survivors out of 4,096 instead of 64 serial full scans).
+    __shared__ uint64_t sm_key[kSampleThreads];
+    __shared__ uint32_t sm_ord[kSampleThreads];
+    __shared__ int sm_w[16];
+    sm_ord[tid] = local_max;
     __syncthreads();
-    if (warp == 0) {
+    ds_bitonic_sort_256_desc(sm_ord, tid);
+
+    uint32_t tau = sm_ord[k - 1];
+    const uint32_t max_ord = sm_ord[0];
+    int my_gt = 0;
+#pragma unroll
+    for (int j = 0; j < kSamplePerThread; ++j) my_gt += (ords[j] > tau) ? 1 : 0;
+    int n_gt = ds_block_sum_256(my_gt, sm_w);
+
+    // 3. Rare skewed-block fallback: binary search on ord until <= 256 elements are strictly > tau while >= k are >= tau.
+    if (n_gt > kSampleThreads) {
+        uint32_t lo = tau;
+        uint32_t hi = max_ord;
+        while (n_gt > kSampleThreads && lo < hi) {
+            const uint32_t mid = lo + ((hi - lo + 1u) >> 1);
+            int cg = 0, cge = 0;
+#pragma unroll
+            for (int j = 0; j < kSamplePerThread; ++j) {
+                cg += (ords[j] > mid) ? 1 : 0;
+                cge += (ords[j] >= mid) ? 1 : 0;
+            }
+            const int tot_gt = ds_block_sum_256(cg, sm_w);
+            const int tot_ge = ds_block_sum_256(cge, sm_w);
+            if (tot_ge < k) {
+                hi = mid - 1u;
+            } else if (tot_gt > kSampleThreads) {
+                lo = mid;
+            } else {
+                lo = hi = mid;
+                n_gt = tot_gt;
+                break;
+            }
+        }
+        tau = lo;
+        my_gt = 0;
+#pragma unroll
+        for (int j = 0; j < kSamplePerThread; ++j) my_gt += (ords[j] > tau) ? 1 : 0;
+        n_gt = ds_block_sum_256(my_gt, sm_w);
+    }
+
+    // 4. Collect all n_gt (<= 256) strictly-greater candidates and bitonic-sort by (ord DESC, id ASC).
+    sm_key[tid] = 0ull;
+    int tot_chk = 0;
+    int pos = ds_block_excl_scan_256(my_gt, sm_w, tot_chk);
+    if (my_gt > 0) {
+#pragma unroll
+        for (int j = 0; j < kSamplePerThread; ++j) {
+            const uint32_t o = ords[j];
+            if (o > tau) {
+                const uint32_t v = (uint32_t) (blo + j * kSampleThreads + tid);
+                sm_key[pos++] = ((uint64_t) o << 32) | (uint64_t) (~v);
+            }
+        }
+    }
+    __syncthreads();
+    if (tot_chk > 0) ds_bitonic_sort_256_desc(sm_key, tid);
+
+    // 5. Fill remaining k - n_gt ties at exact `tau` in strictly ascending id order (coalesced j * 256 + tid layout).
+    if (tot_chk < k && tau > 0u) {
+        int filled = tot_chk;
+        for (int j = 0; j < kSamplePerThread && filled < k; ++j) {
+            const int eq = (ords[j] == tau) ? 1 : 0;
+            int tot_eq = 0;
+            const int off = ds_block_excl_scan_256(eq, sm_w, tot_eq);
+            if (eq && filled + off < k) {
+                const uint32_t v = (uint32_t) (blo + j * kSampleThreads + tid);
+                sm_key[filled + off] = ((uint64_t) tau << 32) | (uint64_t) (~v);
+            }
+            filled += tot_eq;
+        }
+        __syncthreads();
+    }
+
+    // 6. Write exact top-k (preserving original float bits from logits[id] for -0.0f bit parity).
+    if (tid < k) {
         int2* dst = cand + (size_t) blk_x * kDsparkQMax;
-        ds_warp_merge_lists(&wl[0][0], kSampleWarps, kDsparkQMax, k, n_vocab, [&](int r, float v, int id) {
-            if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
-        });
+        const uint64_t key = sm_key[tid];
+        if ((key >> 32) != 0ull) {
+            const int id = (int) (~(uint32_t) key);
+            dst[tid] = make_int2(id, __float_as_int(logits[id]));
+        } else {
+            dst[tid] = make_int2(n_vocab, (int) 0xff800000u);
+        }
     }
 }
 
@@ -873,13 +1018,13 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
 }
 
 // Stage 1: top-k of each 4,096-logit block in exact selection order (larger logit, smaller id).
-__global__ void __launch_bounds__(kSampleWarps * 32)
+__global__ void __launch_bounds__(kSampleThreads)
 k_dspark_sample_part(const float* __restrict__ logits, int n_vocab, const DsparkDrawMeta* __restrict__ meta,
                      int2* __restrict__ cand) {
     dspark_sample_part_dev(logits, n_vocab, meta, cand, (int) blockIdx.x);
 }
 
-__global__ void __launch_bounds__(kSampleWarps * 32)
+__global__ void __launch_bounds__(kSampleThreads)
 k_dspark_sample_part_batch(const float* __restrict__ col_batch, int n_vocab,
                            const DsparkDrawMeta* __restrict__ meta_batch, int2* __restrict__ cand_all) {
     const int s = (int) blockIdx.y;
@@ -920,8 +1065,8 @@ void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* m
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
     if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_row: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
-    k_dspark_sample_part<<<(unsigned) n_blocks, kSampleWarps * 32, 0, (cudaStream_t) stream>>>(logits, n_vocab, meta,
-                                                                                               cand);
+    k_dspark_sample_part<<<(unsigned) n_blocks, kSampleThreads, 0, (cudaStream_t) stream>>>(logits, n_vocab, meta,
+                                                                                            cand);
     k_dspark_sample_merge<<<1, 32, 0, (cudaStream_t) stream>>>(cand, n_blocks, n_vocab, meta, step_i, pick_out,
                                                                q_ids_out, q_p_out);
     check("dspark_sample_row");
@@ -934,7 +1079,7 @@ void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMe
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
     if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_batch: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
-    k_dspark_sample_part_batch<<<dim3((unsigned) n_blocks, (unsigned) n_slots), kSampleWarps * 32, 0,
+    k_dspark_sample_part_batch<<<dim3((unsigned) n_blocks, (unsigned) n_slots), kSampleThreads, 0,
                                  (cudaStream_t) stream>>>(col_batch, n_vocab, meta_batch, cand);
     k_dspark_sample_merge_batch<<<(unsigned) n_slots, 32, 0, (cudaStream_t) stream>>>(
         cand, n_blocks, n_vocab, meta_batch, step_i, dtok_batch, tok_stride, q_rows_per_slot, q_ids_batch, q_p_batch);
