@@ -222,9 +222,12 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         const OpenProbe& p = probes[c];
         if (t->s_.diag_tier_ram >= 0) return std::min(t->s_.diag_tier_ram, t->n_expert_);
         if (p.one_each_ram == 0 || budget_b == 0) return 0;
-        const int dev_homes = std::min(t->n_expert_, p.main_homes + p.peer_slots);
+        const int peer_h = std::min(p.peer_slots, t->n_expert_);
+        const int dev_homes = std::min(t->n_expert_, p.main_homes + peer_h);
+        const uint64_t copies_ram_total = (p.any_per_expert && peer_h > 0) ? t->cold_ram_bytes(peer_h) : p.compact_ram_total;
         const uint64_t cold_ram_total = (p.any_per_expert && dev_homes > 0) ? t->cold_ram_bytes(dev_homes) : 0;
         if (p.any_per_expert && budget_b >= p.compact_ram_total) return t->n_expert_;
+        if (p.any_per_expert && peer_h > 0 && budget_b >= copies_ram_total) return t->n_expert_ - peer_h;
         if (p.any_per_expert && dev_homes > 0 && budget_b >= cold_ram_total) return t->n_expert_ - dev_homes;
         const uint64_t places = budget_b / p.one_each_ram;
         const uint64_t slots = places > 0 ? places - 1 : 0;
@@ -357,6 +360,14 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                       (double) avail / 1073741824.0, commit_short ? " commit charge" : "",
                       commit_short ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str()
                                    : "");
+
+    const uint64_t split_ram_room = core::ram_tier_room(ram_avail_host(usable), plan_extra + tier_extra, true);
+    const uint64_t eff_swap_room = shared_budget > 0 ? std::min(split_ram_room, shared_budget) : split_ram_room;
+    const uint64_t swap_left = eff_swap_room > total_est_ram ? eff_swap_room - total_est_ram : 0;
+    for (size_t c = 0; c < ns; ++c) {
+        probes[c].swap_ram_room =
+            est_ram[c] + core::policy::split_ram_share(swap_left, stages[c].tier->n_layers_, total_moe_layers);
+    }
 
     for (size_t c = 0; c < ns; ++c) {
         const core::OnDevice on(stages[c].device);

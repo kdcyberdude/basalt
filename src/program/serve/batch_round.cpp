@@ -44,6 +44,7 @@ struct SplitPipeJob {
     int n_act = 0;
     int share = 0;   // the slots that share the job's rows (pipeline_share_slots): its drafts' cap, not n_act
     bool confident = false;
+    bool spec_on = true;
     basalt::model::Result res{};
 };
 
@@ -71,6 +72,10 @@ struct Runtime::SplitPipe {
     bool stop = false;
     bool pending = false;
     bool done = false;
+    bool spec_on = true;
+    int pair_half = 0;
+    int pair_tok = 0;
+    Clock::time_point pair_t0{};
     std::unique_ptr<SplitPipeJob> cur;
 
     ~SplitPipe() { shutdown(); }
@@ -353,7 +358,7 @@ bool Runtime::batch_round() {
         return job;
     };
     // Phase A of completing a finished stage-1 job (runs while card 1 is idle, so grammar/logprobs/decode_kept are race-free).
-    const auto accept_job = [&](SplitPipeJob& job, DraftPlan& dp) -> bool {
+    const auto accept_job = [&](SplitPipeJob& job, DraftPlan& dp, int* accepted_tok = nullptr) -> bool {
         if (!job.res.ok()) return failed(job.res.message);
         std::vector<int> kept;
         kept.reserve(job.slots.size());
@@ -363,10 +368,15 @@ bool Runtime::batch_round() {
             job.wins[k].solo = job.n_act == 1;
             if (!slot_window_accept(b, job.wins[k])) return false;
             kept.push_back(job.wins[k].kept);
-            if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
-            else
+            if (accepted_tok && !job.wins[k].reading) *accepted_tok += job.wins[k].kept;
+            if (!job.spec_on) {
+                job.wins[k].want = 0;
+            } else if (job.confident && job.wins[k].want > 0) {
+                job.wins[k].want = kSpecMax;
+            } else {
                 job.wins[k].want =
                     std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
+            }
             if (job.wins[k].want > 0) {
                 const BSlot& sl = bs[(size_t) b];
                 dp.ds.push_back(&slot_session(b));
@@ -446,34 +456,55 @@ bool Runtime::batch_round() {
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
             const int total_act = (int) avail.size() + (int) split_pipe_->cur->slots.size();
+            const Clock::time_point step_t0 = Clock::now();
             std::vector<SlotWin> wins;
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
-            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
+            const bool measured = slot_session(avail[0]).measured_rounds() && !o.reproducible;
+            const bool spec_bandit = measured && !full;
+            if (split_pipe_->pair_half == 0) {
+                split_pipe_->spec_on = !spec_bandit || spolicy.draft(total_act);
+                split_pipe_->pair_t0 = step_t0;
+                split_pipe_->pair_tok = 0;
+            }
+            const bool spec = split_pipe_->spec_on;
+            const int micro_cap = spec ? pipeline_job_cap(cap, (int) avail.size(), total_act, full) : (int) avail.size();
             const int share = pipeline_share_slots((int) avail.size(), total_act, full);
             plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
+                next_job->spec_on = spec;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
                 const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
                 std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
                 if (!r0.ok()) return failed(r0.message);
+                // Let the newly-planned arm govern whether `prev` drafts for its next microbatch so transitioning
+                // to arm 1 drops drafter passes immediately.
+                prev->spec_on = spec;
                 DraftPlan dp;
-                if (!accept_job(*prev, dp)) return false;
+                int acc_tok = 0;
+                if (!accept_job(*prev, dp, &acc_tok)) return false;
                 if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
                     if (!draft_and_end_job(*prev, dp, /*card1_busy=*/false)) return false;
                     stats_lookups_begin();
                     split_pipe_->launch(std::move(next_job));
-                    return true;
+                } else {
+                    stats_lookups_begin();
+                    split_pipe_->launch(std::move(next_job));
+                    if (!draft_and_end_job(*prev, dp, /*card1_busy=*/true)) return false;
                 }
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(next_job));
-                return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                split_pipe_->pair_tok += acc_tok;
+                if (++split_pipe_->pair_half >= 2) {
+                    const double pair_ms = std::chrono::duration<double, std::milli>(Clock::now() - split_pipe_->pair_t0).count();
+                    if (spec_bandit && pair_ms > 0.0) spolicy.observe(split_pipe_->pair_tok, pair_ms);
+                    split_pipe_->pair_half = 0;
+                }
+                return true;
             }
         }
         // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
@@ -606,8 +637,12 @@ bool Runtime::batch_round() {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
+            split_pipe_->spec_on = spec;
+            split_pipe_->pair_half = 0;
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
+            job_a->spec_on = spec;
+            job_b->spec_on = spec;
             stats_lookups_begin();
             if (const basalt::model::Result r0 =
                     job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());

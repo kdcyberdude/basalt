@@ -78,8 +78,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     // --gpu-mode peer / split: a long chunk hands peer card(s) their own experts (all peers in parallel when
     // PeerSplit is active, or the layer's single peer card otherwise); under ~64 tokens the per-layer x-copy and
     // return cost more than parallel products save.
-    const bool multi_peer = (T >= 64 && tier_ && tier_->peer_split().on() && stq_peers_.size() > 1);
-    StqPeerPrefill* sp = (!multi_peer && T >= 64) ? stq_peer_for(tl) : nullptr;
+    const bool multi_peer = (T >= 16 && tier_ && tier_->peer_split().on() && stq_peers_.size() > 1);
+    StqPeerPrefill* sp = (!multi_peer && T >= 16) ? stq_peer_for(tl) : nullptr;
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const size_t n_mpeers = multi_peer ? stq_peers_.size() : 0;
     std::vector<StqPeerPrefill*> msp(n_mpeers, nullptr);
@@ -496,6 +496,21 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     }
                 }
                 lst.swap(mixed);
+            }
+        }
+        for (size_t c : planned_slow_order) {
+            auto& lst = mpeer_lists[c];
+            if (T >= 1536 || lst.size() < 2) continue;
+            std::vector<ActiveExp> loc_small, rest;
+            loc_small.reserve(lst.size());
+            rest.reserve(lst.size());
+            for (const ActiveExp& ae : lst) {
+                if (ae.src.peer && ae.ne <= kStqFusedRows) loc_small.push_back(ae);
+                else rest.push_back(ae);
+            }
+            if (!loc_small.empty() && !rest.empty()) {
+                loc_small.insert(loc_small.end(), rest.begin(), rest.end());
+                lst.swap(loc_small);
             }
         }
         // Keep slow x8 peers computing locally at Hop 3 (fed from a Hop-2 peer, zero GPU 0 TX contention) unless

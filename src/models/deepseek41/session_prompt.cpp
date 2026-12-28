@@ -371,6 +371,12 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         err = "deepseek41: " + fit.error;
         return false;
     }
+    // Never accept an undersized short-prompt chunk (e.g. cap=256 for a 550-tok turn) when lending a few copy
+    // slots lets the reusable kShortChunk (1024) workspace handle the entire turn in one pass without tail cliffs.
+    if (beside && fit.chunk < std::min(tokens, prefillp::kShortChunk)) {
+        err = "deepseek41: short prompt chunk would split without lending";
+        return false;
+    }
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
@@ -672,6 +678,35 @@ bool Session::flush_features(int64_t upto, std::string& err) {
             return false;
         }
         return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
+    }
+    if (split_ && peer_ && drafter_->device() == cs_[0].dev) {
+        const int dst_dev = cs_[0].dev, src_dev = cs_[1].dev;
+        const cudaStream_t dst_st = stream_on(0);
+        if (!split_pipe_overlap_) {
+            core::OnDevice on1(src_dev);
+            if (cudaEventRecord(feat_xfer_ev_on(1), stream_on(1)) != cudaSuccess) {
+                err = "deepseek41: cannot record stage-1 feature event";
+                return false;
+            }
+            core::OnDevice on0(dst_dev);
+            if (cudaStreamWaitEvent(dst_st, feat_xfer_ev_on(1), 0) != cudaSuccess) {
+                err = "deepseek41: cannot wait on stage-1 feature event";
+                return false;
+            }
+        }
+        core::OnDevice on0(dst_dev);
+        for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
+            if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != 1) continue;
+            for (int r = 0; r < q; ++r) {
+                const float* src = dfeat_on(1) + (size_t) r * ff + sl * n;
+                float* dst = dfeat_on(0) + (size_t) r * ff + sl * n;
+                if (cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, n * sizeof(float), dst_st) != cudaSuccess) {
+                    err = "deepseek41: cannot copy stage-1 drafter features over P2P";
+                    return false;
+                }
+            }
+        }
+        return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_on(0), dst_st, err);
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
