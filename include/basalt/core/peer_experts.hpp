@@ -106,7 +106,7 @@ public:
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0,
-               const float* weights = nullptr);
+               const float* weights = nullptr, int32_t dst_tok_off = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -306,6 +306,8 @@ private:
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
+    const float* x_host_cache_[2] = {nullptr, nullptr};
+    const float* x_map_cache_[2] = {nullptr, nullptr};
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
@@ -373,14 +375,15 @@ private:
     void* d_fplan_ = nullptr;
     int fetched_groups_ = 0, fetched_rows_ = 0;       ///< what the last raise planned in scratch slots, not yet queued
     /// The entries of `kind` 3 into h_fplan_: each fetched expert's slot and the entries that use it.
-    bool plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
+    bool plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err,
+                      int32_t dst_tok_off = 0);
     /// The layouts whose kernels have run on this card: the first share of a layout runs them with an empty plan first
     std::vector<kernels::NativeExpertLayout> loaded_;
     /// Spins until the stream has run what was queued.
     bool idle(std::string& err);
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
-              std::string& err);
+              std::string& err, int32_t dst_tok_off = 0);
     double group_share_ = 0.0;                        ///< target peer share from ExpertTier for armed grid_groups sizing
 };
 

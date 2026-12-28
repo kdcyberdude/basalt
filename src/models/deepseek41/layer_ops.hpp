@@ -156,6 +156,26 @@ public:
     virtual void stage_ids_weights(int n_tokens, const int32_t* ids, const float*, void* stream) {
         stage_ids(n_tokens, ids, stream);
     }
+    /// Dual-microbatch Ping-Pong ("NanoFlow") banked staging and split launch/complete routed MoE operations.
+    /// Bank 0 uses `[0, batch_rows/2)` and Bank 1 uses `[batch_rows/2, batch_rows)` of the existing staging buffers.
+    virtual bool pingpong_capable() const { return false; }
+    virtual void stage_rows_bank(int n_tokens, const float* x, int bank, void* stream) {
+        (void) bank;
+        stage_rows(n_tokens, x, stream);
+    }
+    virtual void stage_ids_weights_bank(int n_tokens, const int32_t* ids, const float* w, int bank, void* stream) {
+        (void) bank;
+        stage_ids_weights(n_tokens, ids, w, stream);
+    }
+    virtual bool routed_launch_bank(int layer, int n_tokens, const float* weights, float* out, float* shared_out,
+                                    int bank, void* stream, std::string& err) {
+        (void) bank;
+        return routed_shared_window(layer, n_tokens, weights, out, shared_out, stream, err);
+    }
+    virtual bool routed_complete_bank(int bank, bool allow_promote, int total_rows, void* stream, std::string& err) {
+        (void) bank; (void) allow_promote; (void) total_rows; (void) stream; (void) err;
+        return true;
+    }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.

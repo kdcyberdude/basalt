@@ -149,7 +149,7 @@ struct CardScratch {
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
     uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
-    bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
+    bool ids_read[2] = {false, false};               // per-bank: a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
         core::OnDevice here(dev);
@@ -300,15 +300,23 @@ public:
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
+    bool pingpong_capable() const override {
+        return tier_ != nullptr && m_.batch_rows() >= 32 && (m_.batch_rows() & 1) == 0 && !tier_->peers().empty();
+    }
+    void stage_rows_bank(int T, const float* x, int bank, void* stream) override;
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
     void stage_ids_weights(int T, const int32_t* ids, const float* w, void* stream) override {
+        stage_ids_weights_bank(T, ids, w, 0, stream);
+    }
+    void stage_ids_weights_bank(int T, const int32_t* ids, const float* w, int bank, void* stream) override {
+        const int ent_off = bank == 0 ? 0 : (m_.batch_rows() / 2) * g_.n_used;
         if (d_w_host_ != nullptr && w != nullptr)
-            copy_ids_and_weights(ids, w, d_ids_host_, d_w_host_, T * g_.n_used, stream);
+            copy_ids_and_weights(ids, w, d_ids_host_ + ent_off, d_w_host_ + ent_off, T * g_.n_used, stream);
         else
-            copy_words(ids, d_ids_host_, T * g_.n_used, stream);
+            copy_words(ids, d_ids_host_ + ent_off, T * g_.n_used, stream);
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
@@ -319,11 +327,14 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    bool routed_launch_bank(int il, int T, const float* w, float* out, float* shared_out, int bank, void* stream,
+                            std::string& err) override;
+    bool routed_complete_bank(int bank, bool allow_promote, int total_rows, void* stream, std::string& err) override;
     void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;
     }
-    void await_ids(cudaStream_t st, int n_ids);
+    void await_ids(cudaStream_t st, int n_ids, int bank = 0);
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
@@ -405,6 +416,23 @@ private:
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;
     void* overlap_ctx_ = nullptr;
+    struct PendingRouted {
+        bool active = false;
+        int il = 0, tl = 0, T = 0, bank = 0, tok_off = 0, ent_off = 0;
+        const float* w = nullptr;
+        float* out = nullptr;
+        float* shared_out = nullptr;
+        bool cpu = false, reading = false, on_peer = false, p2p_sig_active = false, split_peers = false;
+        int n_peers = 0;
+        core::PeerExperts* single_peer = nullptr;
+        uint32_t peer_seq = 0, peer_mask = 0;
+        WindowRowPtrs rp{};
+        core::ExpertTier::Lookup lk{};
+        int start[core::ExpertTier::kMaxK + 1] = {};
+        int tok[kLookupK] = {};
+        int row[kLookupK] = {};
+    };
+    std::unique_ptr<PendingRouted> pending_routed_[2];
 };
 
 }  // namespace basalt::models::deepseek41

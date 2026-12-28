@@ -496,21 +496,526 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
-    sc_->ids_read = false;
+    sc_->ids_read[0] = false;
     return overlap_ok;
+}
+
+bool KernelOps::routed_launch_bank(int il, int T, const float* w, float* out, float* shared_out, int bank, void* stream,
+                                   std::string& err) {
+    const int half = m_.batch_rows() / 2;
+    const int K = g_.n_used;
+    if (bank < 0 || bank > 1 || T <= 0 || T > half || T * K > kLookupK) {
+        err = "deepseek41: invalid ping-pong bank geometry";
+        return false;
+    }
+    if ((pending_routed_[0] && pending_routed_[0]->active) || (pending_routed_[1] && pending_routed_[1]->active)) {
+        err = "deepseek41: ping-pong routed launch while another bank is still active";
+        return false;
+    }
+    if (!pending_routed_[bank]) pending_routed_[bank] = std::make_unique<PendingRouted>();
+    PendingRouted& pr = *pending_routed_[bank];
+    pr.active = false;
+
+    const int tl = il - tier_lo_;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    const int n = g_.n_embd;
+    const int tok_off = bank == 0 ? 0 : half;
+    const int ent_off = tok_off * K;
+    float* hx = h_x_ + (size_t) tok_off * (size_t) n;
+    int32_t* hids = h_ids_ + ent_off;
+    float* hw = h_w_ ? (h_w_ + ent_off) : nullptr;
+    float* hrows = h_rows_ + (size_t) ent_off * (size_t) n;
+    float* drows = d_rows_ + (size_t) ent_off * (size_t) n;
+    float* exrows = ex_rows_ + (size_t) ent_off * (size_t) n;
+    const bool per_expert = el.has_per_expert();
+    const void* act_buf = layer_is_exl3(el)
+        ? (const void*) ((const float*) ex_xf32_ + (size_t) tok_off * (size_t) n)
+        : (const void*) ((const uint8_t*) ex_xq_ + (bank == 0 ? 0u : kernels::native_q8_1_bytes(n, half)));
+    const kernels::NativeExpertLayout L =
+        per_expert ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
+    if (!per_expert && L.bytes != el.blob_bytes) {
+        err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
+        return false;
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    const bool split_peers = tier_->peer_split().on() && tier_->peers().size() > 1;
+    const int n_peers = split_peers ? (int) tier_->peers().size() : (tier_->peer_for(tl) ? 1 : 0);
+    core::PeerExperts* single_peer = (!split_peers && n_peers == 1) ? tier_->peer_for(tl) : nullptr;
+    PeerArmAll armed;
+    if (n_peers > 0) {
+        (void) cudaStreamQuery(st);
+        if (tier_->has_peer_moves()) {
+            if (split_peers) {
+                for (int c = 0; c < n_peers; ++c) {
+                    if (!tier_->has_peer_move_on(c, tl)) continue;
+                    core::PeerExperts* p = tier_->peers()[(size_t) c].get();
+                    if (p && !p->prepare_for_copy_pump(err)) return false;
+                }
+            } else if (tier_->has_peer_move_on(tier_->peer_card_index(tl), tl) &&
+                       !single_peer->prepare_for_copy_pump(err)) {
+                return false;
+            }
+        }
+    }
+    tier_->pump(tl, 0);
+    bool peer_reduce[PeerArmAll::kMax] = {};
+    if (n_peers > 0) {
+        kernels::NativeExpertLayout limited = L;
+        limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+        const int64_t pgroups = split_peers
+            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 64)
+            : core::policy::peer_groups(T);
+        if (split_peers) {
+            for (int c = 0; c < n_peers; ++c) {
+                core::PeerExperts* p = tier_->peers()[(size_t) c].get();
+                if (!p->arm(limited, hx, T, K, pgroups, err)) return false;
+                armed.add(p);
+                peer_reduce[c] = p->armed_p2p_reduce();
+            }
+        } else {
+            if (!single_peer->arm(limited, hx, T, K, pgroups, err)) return false;
+            armed.add(single_peer);
+            peer_reduce[0] = single_peer->armed_p2p_reduce();
+        }
+    }
+    await_ids(st, T * K, bank);
+    int32_t uniq[core::ExpertTier::kMaxK];
+    int nu = 0;
+    int uidx[kLookupK];
+    std::memset(pr.start, 0, sizeof(pr.start));
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k) {
+            const int32_t e = hids[t * K + k];
+            int u = 0;
+            while (u < nu && uniq[u] != e) ++u;
+            if (u == nu) uniq[nu++] = e;
+            uidx[t * K + k] = u;
+            if (e != -1) ++pr.start[u + 1];
+        }
+    for (int u = 0; u < nu; ++u) pr.start[u + 1] += pr.start[u];
+    {
+        int fill[core::ExpertTier::kMaxK];
+        std::copy(pr.start, pr.start + nu, fill);
+        for (int r = 0; r < T * K; ++r) {
+            if (hids[r] == -1) continue;
+            const int j = fill[uidx[r]]++;
+            pr.tok[j] = r / K;
+            pr.row[j] = r;
+        }
+    }
+    if (!tier_->lookup(tl, uniq, nu, pr.lk, err)) return false;
+    const int n_fetched = tier_->fetch_rows(tl, pr.lk, pr.start);
+    bool cpu = false, reading = false, on_peer = false;
+    int8_t u_pcard[core::ExpertTier::kMaxK];
+    bool peer_has_work[PeerArmAll::kMax] = {};
+    bool peer_has_fetched[PeerArmAll::kMax] = {};
+    const int fetch_card = tier_->peer_card_index(tl);
+    for (int i = 0; i < nu; ++i) {
+        cpu = cpu || (!pr.lk.dev[i] && !pr.lk.peer[i] && !pr.lk.reading[i] && !pr.lk.dropped[i]);
+        reading = reading || pr.lk.reading[i];
+        if (pr.lk.peer[i]) {
+            on_peer = true;
+            if (split_peers) {
+                const int pc = pr.lk.fetched[i] ? (pr.lk.fetch_card[i] >= 0 ? (int) pr.lk.fetch_card[i] : fetch_card)
+                                                : tier_->home_card(tl, uniq[i]);
+                u_pcard[i] = (int8_t) pc;
+                if (pc >= 0 && pc < n_peers) {
+                    peer_has_work[pc] = true;
+                    if (pr.lk.fetched[i]) peer_has_fetched[pc] = true;
+                }
+            } else {
+                u_pcard[i] = 0;
+                peer_has_work[0] = true;
+                if (pr.lk.fetched[i]) peer_has_fetched[0] = true;
+            }
+        } else {
+            u_pcard[i] = -1;
+        }
+    }
+    bool all_p2p_direct = n_peers > 0;
+    bool all_p2p_signal = n_peers > 0;
+    if (split_peers) {
+        for (int c = 0; c < n_peers; ++c) {
+            if (!peer_has_work[c]) continue;
+            const core::PeerExperts* p = tier_->peers()[(size_t) c].get();
+            all_p2p_direct = all_p2p_direct && p->p2p_output();
+            all_p2p_signal = all_p2p_signal && p->p2p_signal();
+        }
+    } else if (single_peer) {
+        all_p2p_direct = single_peer->p2p_output();
+        all_p2p_signal = single_peer->p2p_signal();
+    }
+    const bool p2p_direct = all_p2p_direct;
+    const bool p2p_sig_active = p2p_direct && all_p2p_signal && on_peer;
+    uint32_t peer_seq = 0;
+    if (p2p_sig_active) {
+        peer_seq = ++sc_->peer_join_seq;
+        if (peer_seq == 0) peer_seq = ++sc_->peer_join_seq;
+    }
+    if (split_peers) {
+        for (int c = 0; c < n_peers; ++c) {
+            core::PeerExperts* p = tier_->peers()[(size_t) c].get();
+            armed.disarm(c);
+            if (!peer_has_work[c]) {
+                if (!p->raise(tl, nullptr, nullptr, err, 0, nullptr, 0)) return false;
+                continue;
+            }
+            int32_t kind[kLookupK] = {};
+            for (int r = 0; r < T * K; ++r) {
+                const int u = uidx[r];
+                kind[r] = (pr.lk.peer[u] && u_pcard[u] == c) ? (pr.lk.fetched[u] ? 3 : 2) : 0;
+            }
+            if (!p->raise(tl, hids, kind, err, p2p_sig_active ? peer_seq : 0, hw, tok_off)) return false;
+        }
+    } else if (single_peer) {
+        int32_t kind[kLookupK] = {};
+        for (int r = 0; r < T * K; ++r) kind[r] = !pr.lk.peer[uidx[r]] ? 0 : pr.lk.fetched[uidx[r]] ? 3 : 2;
+        armed.disarm(0);
+        if (!single_peer->raise(tl, hids, kind, err, p2p_sig_active ? peer_seq : 0, hw, tok_off)) return false;
+    }
+    CpuJoin join;
+    if (cpu) {
+        tier_->start_cpu_rows(tl, hx, pr.lk, pr.start, pr.tok, pr.row, hrows);
+        join.tier = tier_.get();
+    }
+    const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
+                                 int ne) {
+        constexpr size_t kMaxCompactWords = 3 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
+        uint32_t words[kMaxCompactWords];
+        const int off_start = 2 * ng;
+        const int off_ng = off_start + ng + 1;
+        const int off_dst = off_ng + 1;
+        const int off_tok = off_dst + ne;
+        const int total_words = off_tok + ne;
+        std::memcpy(words, pl.ptr, (size_t) ng * sizeof(unsigned long long));
+        std::memcpy(words + off_start, pl.start, (size_t) (ng + 1) * sizeof(int32_t));
+        words[off_ng] = (uint32_t) ng;
+        std::memcpy(words + off_dst, pl.dst, (size_t) ne * sizeof(int32_t));
+        std::memcpy(words + off_tok, pl.tok, (size_t) ne * sizeof(int32_t));
+        put_words(words, dev_plan, total_words, stream);
+        auto* dp = static_cast<uint32_t*>(dev_plan);
+        kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il],
+                                               reinterpret_cast<const unsigned long long*>(dp),
+                                               reinterpret_cast<const int32_t*>(dp + off_start),
+                                               reinterpret_cast<const int32_t*>(dp + off_ng),
+                                               reinterpret_cast<const int32_t*>(dp + off_dst),
+                                               reinterpret_cast<const int32_t*>(dp + off_tok), ng, ne, act_buf, ex_scr_,
+                                               exrows, stream);
+    };
+    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
+        if (has_v8_dev_ && d_v8_descs_ != nullptr) {
+            unsigned long long ptr[core::ExpertTier::kMaxK];
+            int32_t gstart[core::ExpertTier::kMaxK + 1];
+            int32_t dst[kLookupK], tok_i[kLookupK];
+            int ng = 0, ne = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!pr.lk.dev[i] || pr.lk.fetched[i] != fetched) continue;
+                ptr[ng] = (unsigned long long) pr.lk.dev[i];
+                gstart[ng] = ne;
+                for (int j = pr.start[i]; j < pr.start[i + 1]; ++j) {
+                    dst[ne] = pr.row[j];
+                    tok_i[ne] = pr.tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            if (ng == 0) return true;
+            gstart[ng] = ne;
+            const int n_ids = T * K;
+            constexpr size_t kMaxV8DevWords = 3 * core::ExpertTier::kMaxK + 3 * kLookupK + 4;
+            uint32_t words[kMaxV8DevWords];
+            const int off_start = 2 * ng;
+            const int off_ng = off_start + ng + 1;
+            const int off_dst = off_ng + 1;
+            const int off_tok = off_dst + ne;
+            const int off_eid = off_tok + ne;
+            const int total_words = off_eid + n_ids;
+            std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+            std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+            words[off_ng] = (uint32_t) ng;
+            std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+            std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+            std::memcpy(words + off_eid, hids, (size_t) n_ids * 4);
+            put_words(words, dev_plan_base, total_words, stream);
+            auto* dp = (uint32_t*) dev_plan_base;
+            kernels::PdlScope pdl(true);
+            kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, d_v8_descs_ + (size_t) il * (size_t) g_.n_expert,
+                                                (const int32_t*) (dp + off_eid), (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                                ng, ne, (const float*) act_buf, ex_scr_, exrows, stream, ng,
+                                                g_.clamp_exp[(size_t) il]);
+            return true;
+        }
+        unsigned long long ptr[core::ExpertTier::kMaxK];
+        int32_t gstart[core::ExpertTier::kMaxK + 1];
+        int32_t dst[kLookupK], tok_i[kLookupK];
+        uint32_t vec_off[core::ExpertTier::kMaxK], dn_off[core::ExpertTier::kMaxK];
+        int gu_t_of[core::ExpertTier::kMaxK], d_t_of[core::ExpertTier::kMaxK];
+        size_t up_off_of[core::ExpertTier::kMaxK];
+        const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, g_.n_ff_exp);
+        int ng = 0, ne = 0;
+        for (int i = 0; i < nu; ++i) {
+            if (!pr.lk.dev[i] || pr.lk.fetched[i] != fetched) continue;
+            const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
+            const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, n, g_.n_ff_exp);
+            ptr[ng] = (unsigned long long) pr.lk.dev[i];
+            gstart[ng] = ne;
+            vec_off[ng] = (uint32_t) (lb.bytes - vec_bytes);
+            dn_off[ng] = (uint32_t) lb.down_off;
+            gu_t_of[ng] = gt;
+            d_t_of[ng] = dt;
+            up_off_of[ng] = lb.up_off;
+            for (int j = pr.start[i]; j < pr.start[i + 1]; ++j) {
+                dst[ne] = pr.row[j];
+                tok_i[ne] = pr.tok[j];
+                ++ne;
+            }
+            ++ng;
+        }
+        if (ng == 0) return true;
+        gstart[ng] = ne;
+        int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
+        constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
+        kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
+        int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+        bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
+        for (int g0 = 0; g0 < ng; ++g0) {
+            if (!gdone[g0]) {
+                if (n_gu >= kMaxRateBuckets) {
+                    err = "deepseek41: too many distinct STQ gate/up rates in decode window";
+                    return false;
+                }
+                const int t = gu_t_of[g0], off = gpos;
+                for (int g = g0; g < ng; ++g)
+                    if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+            }
+            if (!ddone[g0]) {
+                if (n_d >= kMaxRateBuckets) {
+                    err = "deepseek41: too many distinct STQ down rates in decode window";
+                    return false;
+                }
+                const int t = d_t_of[g0], off = dpos;
+                for (int g = g0; g < ng; ++g)
+                    if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                d_b[n_d++] = {t, off, dpos - off, 0};
+            }
+        }
+        constexpr size_t kMaxV8Words = 7 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
+        uint32_t words[kMaxV8Words];
+        const int off_start = 2 * ng, off_ng = off_start + ng + 1, off_dst = off_ng + 1, off_tok = off_dst + ne;
+        const int off_vec = off_tok + ne, off_dn = off_vec + ng, off_gui = off_dn + ng, off_di = off_gui + ng;
+        const int total_words = off_di + ng;
+        std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+        std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+        words[off_ng] = (uint32_t) ng;
+        std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+        std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+        std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+        std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+        std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+        std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+        put_words(words, dev_plan_base, total_words, stream);
+        auto* dp = (uint32_t*) dev_plan_base;
+        kernels::exl3_expert_grouped_v8(n, g_.n_ff_exp, (const unsigned long long*) dp,
+                                        (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                        (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                        dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                        (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
+                                        ex_scr_, exrows, stream, g_.clamp_exp[(size_t) il]);
+        return true;
+    };
+    const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) -> bool {
+        if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base);
+        bool done[core::ExpertTier::kMaxK] = {};
+        int bucket = 0;
+        for (int i0 = 0; i0 < nu; ++i0) {
+            if (done[i0] || !pr.lk.dev[i0] || pr.lk.fetched[i0] != fetched) continue;
+            const int gu_t = el.gu_type_of(uniq[i0]), d_t = el.d_type_of(uniq[i0]);
+            WindowPlan pl{};
+            int ng = 0, ne = 0;
+            for (int i = i0; i < nu; ++i) {
+                if (done[i] || !pr.lk.dev[i] || pr.lk.fetched[i] != fetched) continue;
+                if (el.gu_type_of(uniq[i]) != gu_t || el.d_type_of(uniq[i]) != d_t) continue;
+                done[i] = true;
+                pl.ptr[ng] = (unsigned long long) pr.lk.dev[i];
+                pl.start[ng] = ne;
+                for (int j = pr.start[i]; j < pr.start[i + 1]; ++j) {
+                    pl.dst[ne] = pr.row[j];
+                    pl.tok[ne] = pr.tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            pl.start[ng] = ne;
+            pl.ng[0] = ng;
+            if (bucket > 0 && bucket % kMaxPlanBuckets == 0) cudaStreamSynchronize(st);
+            void* slot_dev = (uint8_t*) dev_plan_base + (size_t) (bucket % kMaxPlanBuckets) * kPlanSlotBytes;
+            const kernels::NativeExpertLayout lb = kernels::native_expert_layout(gu_t, d_t, n, g_.n_ff_exp);
+            gpu_share_L(lb, pl, slot_dev, ng, ne);
+            ++bucket;
+        }
+        return true;
+    };
+    if (per_expert) {
+        if (!dispatch_v8(false, ex_plan_)) {
+            if (n_fetched) tier_->release_fetch(st);
+            return false;
+        }
+        if (n_fetched) {
+            if (!tier_->await_fetch(st, err)) return false;
+            const bool ok = dispatch_v8(true, ex_plan2_);
+            tier_->release_fetch(st);
+            if (!ok) return false;
+        }
+    } else {
+        const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
+            int ng = 0, ne = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!pr.lk.dev[i] || pr.lk.fetched[i] != fetched) continue;
+                pl.ptr[ng] = (unsigned long long) pr.lk.dev[i];
+                pl.start[ng] = ne;
+                for (int j = pr.start[i]; j < pr.start[i + 1]; ++j) {
+                    pl.dst[ne] = pr.row[j];
+                    pl.tok[ne] = pr.tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            pl.start[ng] = ne;
+            pl.ng[0] = ng;
+            entries = ne;
+            return ng;
+        };
+        WindowPlan plan;
+        int entries = 0;
+        const int nhits = make_plan(plan, false, entries);
+        if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
+        if (n_fetched) {
+            const int ng = make_plan(plan, true, entries);
+            if (!tier_->await_fetch(st, err)) return false;
+            gpu_share_L(L, plan, ex_plan2_, ng, entries);
+            tier_->release_fetch(st);
+        }
+    }
+    if (split_peers) {
+        for (int c = 0; c < n_peers; ++c)
+            if (peer_has_fetched[c] && !tier_->peers()[(size_t) c]->run_fetched(err)) return false;
+    } else if (single_peer && !single_peer->run_fetched(err)) {
+        return false;
+    }
+    // hids is no longer read after peer raise and GPU plan pack; reset it immediately for this bank.
+    for (int r = 0; r < T * K; ++r) hids[r] = kIdPending;
+    sc_->ids_read[bank] = false;
+
+    WindowRowPtrs rp{};
+    rp.dev_rows = exrows;
+    rp.host_rows = drows;
+    rp.zero_row = tier_->zero_row();
+    const int single_pc = (!split_peers && single_peer) ? tier_->peer_card_index(tl) : -1;
+    bool any_peer_reduced = false;
+    for (int r = 0; r < T * K; ++r) {
+        const int u = uidx[r];
+        const bool peer_res_red = pr.lk.peer[u] && !pr.lk.fetched[u] &&
+            (split_peers ? (u_pcard[u] >= 0 && peer_reduce[u_pcard[u]]) : (single_pc >= 0 && peer_reduce[0]));
+        if (peer_res_red) {
+            const int pc = split_peers ? (int) u_pcard[u] : single_pc;
+            rp.peer_mask[r / K] |= (uint8_t) (1u << pc);
+            any_peer_reduced = true;
+            rp.set(r, 2u);
+            continue;
+        }
+        const bool peer_p2p = pr.lk.peer[u] && (split_peers ? (u_pcard[u] >= 0 && tier_->peers()[(size_t) u_pcard[u]]->p2p_output())
+                                                            : p2p_direct);
+        const uint8_t kind = (pr.lk.dev[u] || peer_p2p) ? 0u : (pr.lk.dropped[u] ? 2u : 1u);
+        rp.set(r, kind);
+    }
+    if (any_peer_reduced) {
+        rp.peer_acc = ex_peer_acc_ + (size_t) tok_off * (size_t) n;
+        rp.peer_stride = ex_peer_acc_rows_;
+    }
+    uint32_t pmask = 0u;
+    if (split_peers) {
+        for (int c = 0; c < n_peers; ++c)
+            if (peer_has_work[c]) pmask |= (1u << c);
+    }
+    pr.il = il;
+    pr.tl = tl;
+    pr.T = T;
+    pr.bank = bank;
+    pr.tok_off = tok_off;
+    pr.ent_off = ent_off;
+    pr.w = w;
+    pr.out = out;
+    pr.shared_out = shared_out;
+    pr.cpu = cpu;
+    pr.reading = reading;
+    pr.on_peer = on_peer;
+    pr.p2p_sig_active = p2p_sig_active;
+    pr.split_peers = split_peers;
+    pr.n_peers = n_peers;
+    pr.single_peer = single_peer;
+    pr.peer_seq = peer_seq;
+    pr.peer_mask = pmask;
+    pr.rp = rp;
+    pr.active = true;
+    join.tier = nullptr;   // transfer CPU join ownership to routed_complete_bank
+    (void) cudaStreamQuery(st);
+    return true;
+}
+
+bool KernelOps::routed_complete_bank(int bank, bool allow_promote, int total_rows, void* stream, std::string& err) {
+    if (bank < 0 || bank > 1 || !pending_routed_[bank] || !pending_routed_[bank]->active) return true;
+    PendingRouted& pr = *pending_routed_[bank];
+    pr.active = false;
+    const int n = g_.n_embd;
+    float* hx = h_x_ + (size_t) pr.tok_off * (size_t) n;
+    float* hrows = h_rows_ + (size_t) pr.ent_off * (size_t) n;
+    if (pr.cpu) tier_->finish_cpu();
+    if (pr.reading) {
+        if (!tier_->run_reading_cpu(pr.tl, hx, pr.lk, pr.start, pr.tok, pr.row, hrows, err)) return false;
+    }
+    if (pr.split_peers) {
+        for (int c = 0; c < pr.n_peers; ++c)
+            if (!tier_->peers()[(size_t) c]->finish(nullptr, err)) return false;
+    } else if (pr.single_peer && !pr.single_peer->finish(nullptr, err)) {
+        return false;
+    }
+    if (allow_promote && (pr.cpu || pr.reading)) tier_->promote(pr.tl, pr.lk);
+    std::atomic_thread_fence(std::memory_order_release);
+    if (pr.p2p_sig_active) {
+        if (pr.split_peers) {
+            kernels::wait_words_mask(d_peer_join_, pr.peer_mask, pr.peer_seq, stream);
+        } else {
+            kernels::wait_word(d_peer_join_ + tier_->peer_card_index(pr.tl), pr.peer_seq, stream);
+        }
+    } else if (pr.cpu || pr.reading || pr.on_peer) {
+        const uint32_t jv = ++sc_->join_seq;
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile uint32_t*) h_join_ = jv;
+        kernels::wait_word(d_join_, jv, stream);
+    }
+    weighted_sum_window(pr.rp, pr.w, pr.T, g_.n_used, n, pr.out, stream, pr.shared_out);
+    if (allow_promote) {
+        tier_->mark_gap((cudaStream_t) stream);
+        tier_->pump(-1, 2 + total_rows);
+    }
+    return true;
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
 // A launch that failed never writes them.
-void KernelOps::await_ids(cudaStream_t st, int n_ids) {
-    if (sc_->ids_read) {   // a layer that failed left its ids behind
+void KernelOps::await_ids(cudaStream_t st, int n_ids, int bank) {
+    if (sc_->ids_read[bank]) {   // a layer that failed left its ids behind
         core::window_sync::host_sync(st);
         return;
     }
-    sc_->ids_read = true;
+    sc_->ids_read[bank] = true;
     (void) cudaStreamQuery(st);   // submit the publish before polling its host word
     constexpr int kSpins = 1 << 22;
-    const volatile int32_t* ids = h_ids_;
+    const int ent_off = bank == 0 ? 0 : (m_.batch_rows() / 2) * g_.n_used;
+    const volatile int32_t* ids = h_ids_ + ent_off;
     {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
         core::window_sync::HostSpin spin;
         for (int s = 0; s < kSpins; ++s) {
@@ -982,7 +1487,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
-    sc_->ids_read = false;
+    sc_->ids_read[0] = false;
     return overlap_ok;
 }
 

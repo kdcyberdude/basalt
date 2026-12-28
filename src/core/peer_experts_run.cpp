@@ -56,7 +56,7 @@ void tile_experts(const basalt::kernels::NativeExpertLayout& L, int n_expert, co
 }  // namespace
 
 bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups,
-                       int& rows, std::string& err) {
+                       int& rows, std::string& err, int32_t dst_tok_off) {
     row_of_.clear();
     plan_experts_.clear();
     groups = rows = 0;
@@ -130,7 +130,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
                 const int r = grp_counts_[(size_t) g]++;
                 m.dst[r] = r;
                 m.tok[r] = (int32_t) (i / k);
-                m.out_row[r] = (int32_t) i;
+                m.out_row[r] = (int32_t) ((int64_t) dst_tok_off * k + i);
                 if (has_stq_layers_) m.vec_off[r] = (uint32_t) (layer * n_expert_ + ids[i]);
                 row_of_[(size_t) r] = (int32_t) i;
             }
@@ -337,8 +337,23 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     On on(device_);
     const cudaStream_t s = stream_;
     if (x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
+        if (x == x_host_cache_[0]) {
+            x_host_ = x_host_cache_[0];
+            x_map_ = x_map_cache_[0];
+        } else if (x == x_host_cache_[1]) {
+            x_host_ = x_host_cache_[1];
+            x_map_ = x_map_cache_[1];
+        } else {
+            const float* mapped = nullptr;
+            if (!ck(cudaHostGetDevicePointer((void**) &mapped, const_cast<float*>(x), 0), "mapped activations", err))
+                return false;
+            x_host_cache_[1] = x_host_cache_[0];
+            x_map_cache_[1] = x_map_cache_[0];
+            x_host_cache_[0] = x;
+            x_map_cache_[0] = mapped;
+            x_host_ = x;
+            x_map_ = mapped;
+        }
     }
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     bool use_stq_graph = false;
@@ -522,17 +537,21 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
 }
 
 bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val,
-                        const float* weights) {
+                        const float* weights, int32_t dst_tok_off) {
     if (!armed_) return true;
     int groups = 0, rows = 0;
     const int64_t cap = armed_tok_ * armed_k_;
-    bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
+    bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err, dst_tok_off);
     if (armed_p2p_reduce_) {
         const Meta hm(h_meta_, cap);
         if (!ok || rows == 0) {
             hm.out_row[0] = 0;
         } else if (weights == nullptr) {
             err = "peer experts: missing routing weights for armed p2p partial reduction";
+            ok = false;
+            hm.out_row[0] = 0;
+        } else if (dst_tok_off < 0 || (int64_t) dst_tok_off + armed_tok_ > p2p_peer_acc_rows_) {
+            err = "peer experts: dst_tok_off exceeds p2p_peer_acc capacity";
             ok = false;
             hm.out_row[0] = 0;
         } else {
@@ -550,7 +569,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
             int32_t run = 0;
             for (int t = 0; t < (int) armed_tok_; ++t) {
                 if (t_cnt[t] == 0) continue;
-                act_tok[n_act] = t;
+                act_tok[n_act] = dst_tok_off + t;
                 tstart[n_act] = run;
                 t_pos[t] = run;
                 run += t_cnt[t];
@@ -561,7 +580,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
             hm.out_row[0] = n_act;
         }
     }
-    if (ok && scratch_used_ > 0) ok = plan_fetched(layer, ids, cap, kind, err);
+    if (ok && scratch_used_ > 0) ok = plan_fetched(layer, ids, cap, kind, err, dst_tok_off);
     if (ok) {
         const Meta hm(h_meta_, cap);
         uint64_t tok_mask = 0ull;
@@ -674,7 +693,8 @@ bool PeerExperts::fetch_busy() const {
     return scratch_used_ > 0 && fetch_ev_ != nullptr && cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
 }
 
-bool PeerExperts::plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
+bool PeerExperts::plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err,
+                               int32_t dst_tok_off) {
     const Meta m(h_fplan_, n);
     fplan_experts_.clear();
     int groups = 0, rows = 0;
@@ -737,7 +757,7 @@ bool PeerExperts::plan_fetched(int64_t layer, const int32_t* ids, int64_t n, con
             const int r = grp_counts_[(size_t) g]++;
             m.dst[r] = r;
             m.tok[r] = (int32_t) (i / armed_k_);
-            m.out_row[r] = (int32_t) i;
+            m.out_row[r] = (int32_t) ((int64_t) dst_tok_off * armed_k_ + i);
             if (has_stq_layers_) m.vec_off[r] = (uint32_t) (layer * n_expert_ + ids[i]);
         }
     }

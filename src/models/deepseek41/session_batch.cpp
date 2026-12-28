@@ -393,6 +393,192 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[2] = {nullptr, nullptr};
+
+    // Dual-microbatch Ping-Pong ("NanoFlow"): split wide decode batches R >= R_thresh along a segment boundary into
+    // two halves A [0..R_A) and B [R_A..R) using disjoint staging banks 0 and 1. While GPUs 1-6 + CPU pool run
+    // routed MoE for one half, GPU 0 simultaneously executes Attention + Dense + Shared for the other half.
+    const int pp_min_rows = []() {
+        const char* ev = std::getenv("BASALT_PINGPONG_MIN_ROWS");
+        if (ev && *ev) return std::atoi(ev);
+        return 64;
+    }();
+    if (!split_ && !m_.adapters() && !lossy_ && il_lo == 0 && il_hi == g_.n_layers && v.n >= 4 &&
+        pp_min_rows > 0 && R >= pp_min_rows && ops_->pingpong_capable()) {
+        const int half_cap = m_.batch_rows() / 2;
+        int split_seg = -1;
+        int best_diff = R + 1;
+        int cum = 0;
+        for (int i = 0; i < v.n - 1; ++i) {
+            cum += rows(i);
+            const int rb = R - cum;
+            if (cum > 0 && rb > 0 && cum <= half_cap && rb <= half_cap) {
+                const int d = std::abs(cum - rb);
+                if (d < best_diff) {
+                    best_diff = d;
+                    split_seg = i + 1;
+                }
+            }
+        }
+        if (split_seg > 0) {
+            const int r_a = (int) row0(split_seg);
+            const int r_b = R - r_a;
+            const int seg_lo[2] = {0, split_seg};
+            const int seg_hi[2] = {split_seg, v.n};
+            const int row_off[2] = {0, r_a};
+            const int row_cnt[2] = {r_a, r_b};
+            {
+                int32_t p[kMaxRows], ad[kMaxRows];
+                for (int i = 0; i < v.n; ++i)
+                    for (int t = 0; t < rows(i); ++t)
+                        p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t), ad[row0(i) + (size_t) t] = seg(i)->adapter_;
+                wpos[0] = op_[0]->window_positions(p, R, st);
+                op_[0]->stage_adapters({ad, (size_t) R}, st);
+            }
+            const auto prep_half = [&](int il, int h) -> bool {
+                const int s0 = seg_lo[h], s1 = seg_hi[h], nh = s1 - s0;
+                const size_t ro = (size_t) row_off[h];
+                const int Rh = row_cnt[h];
+                float* xh = x_ + ro * kHcMult * n;
+                float* x2h = x2_ + ro * kHcMult * n;
+                float* curh = cur_ + ro * n;
+                float* ffn_h = ffn_sum_ + ro * n;
+                float* sh_h = sh_out_ + ro * n;
+                int32_t* ids_h = ids_ + ro * (size_t) g_.n_used;
+                float* rw_h = rw_ + ro * (size_t) g_.n_used;
+                const float* pre_prev = il > 0 ? (coef_f_[(il - 1) & 1] + ro * kHcCoef) : nullptr;
+                float* coef_f = coef_f_[il & 1] + ro * kHcCoef;
+                if (il > 0) {
+                    hc_post(ffn_h, x2h, pre_prev, kHcCoef, Rh, (int) n, xh, st);
+                }
+                for (size_t k = 0; k < en.layers.size(); ++k) {
+                    if (en.layers[k] != il) continue;
+                    const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+                    if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                    EngramArgs ea;
+                    ea.n_embd = (int) n;
+                    const WindowRows& wr = *rows_[0];
+                    if (nh > 1 && k < wr.batch_erow_h.size() && wr.batch_erow_h[k] && wr.batch_ekv) {
+                        const size_t row_floats = (size_t) en.hash.n_cols() * 256;
+                        for (int i = s0; i < s1; ++i) {
+                            Session* s = seg(i);
+                            if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                            std::memcpy(wr.batch_erow_h[k] + row0(i) * row_floats, s->erow_h_[k],
+                                        (size_t) rows(i) * row_floats * sizeof(float));
+                        }
+                        const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+                        if (!kvw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                        dense_f32(*kvw, wr.batch_erow_d[k] + ro * row_floats, q8_, wr.batch_ekv, (int) row_floats,
+                                  (int) (5 * n), Rh, st);
+                        engram_apply(wr.batch_ekv, (const float*) gw->ptr, nullptr, Rh, ea, xh, st);
+                    } else {
+                        for (int i = s0; i < s1; ++i) {
+                            Session* s = seg(i);
+                            if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                            if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, 0), s->eq8_on(k, 0), s->ekv_on(k, 0)))
+                                return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                            engram_apply(s->ekv_on(k, 0), (const float*) gw->ptr, nullptr, rows(i), ea,
+                                         x_ + row0(i) * kHcMult * n, st);
+                        }
+                    }
+                }
+                if (drafter_) {
+                    if (il == feat_first_on_[0] && h == 0 && drafter_card_ == 0) drafter_->after_staging(stream_);
+                    if (const int slot = drafter_->feature_slot(il); slot >= 0)
+                        for (int i = s0; i < s1; ++i)
+                            dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n,
+                                           seg(i)->dfeat_on(0) + (size_t) slot * n, drafter_->feature_floats(), st);
+                }
+                DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
+                if (pre_prev) {
+                    hc_pre_rms_norm(xh, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), Rh, (int) n, g_.rms_eps,
+                                    nullptr, normed_, st);
+                } else {
+                    if (engram_at(0))
+                        for (int t = 0; t < Rh; ++t) copy_rows(xh + (size_t) t * kHcMult * n, curh + (size_t) t * n, (int) n, st);
+                    rms_norm(curh, wf(il, "attn_norm.weight"), Rh, (int) n, g_.rms_eps, normed_, st);
+                }
+                DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+                if (!pre_prev && !need_x0()) broadcast_streams(curh, xh, Rh, (int) n, mix_st_);
+                hc_mixes(xh, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"),
+                         Rh, hca, hc_ws_, coef_a_, mix_st_);
+                DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+                {
+                    LayerOps* segs[kMaxRows];
+                    int r0[kMaxRows], nr[kMaxRows];
+                    for (int j = 0; j < nh; ++j) {
+                        const int i = s0 + j;
+                        segs[j] = seg(i)->op_[0].get();
+                        r0[j] = (int) (row0(i) - ro);
+                        nr[j] = rows(i);
+                    }
+                    if (!op_[0]->attention_rows(il, nh, segs, r0, nr, Rh, wpos[0] + ro, normed_, attn_out_, st, err_))
+                        return false;
+                }
+                DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+                hc_post(attn_out_, xh, coef_a_, kHcCoef, Rh, (int) n, x2h, st);
+                DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
+                DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+                hc_mixes(x2h, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"),
+                         Rh, hca, hc_ws_, coef_f, mix_st_);
+                DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+                hc_pre_rms_norm(x2h, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), Rh, (int) n, g_.rms_eps,
+                                nullptr, normed_, st);
+                DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+                DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+                ops_->stage_rows_bank(Rh, normed_, h, row_st_);
+                DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+                route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), Rh, ra, rlogits_, ids_h, rw_h, st);
+                DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+                ops_->stage_ids_weights_bank(Rh, ids_h, rw_h, h, st);
+                DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+                if (!ops_->shared_expert_window(il, Rh, normed_, sh_h, st, err_)) return false;
+                if (drafter_ && il == feat_last_ && h == 1 && drafter_card_ == 0) {
+                    Session* s = seg(v.n - 1);
+                    ToCard dc(*this, drafter_card_);
+                    std::string se;
+                    DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
+                    s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1),
+                                                 s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
+                    if (!se.empty()) return fail(se);
+                }
+                (void) cudaStreamQuery(stream_);   // flush GPU 0 PREP(h) before host blocks completing the other half
+                return true;
+            };
+            bool pending = false;
+            int pending_bank = -1;
+            int pending_il = -1;
+            for (int il = il_lo; il < il_hi; ++il) {
+                if (il == 0) ops_->begin_token(v.reqs[0].pos, R);
+                for (int h = 0; h < 2; ++h) {
+                    if (!prep_half(il, h)) {
+                        if (pending) {
+                            std::string ignored;
+                            (void) ops_->routed_complete_bank(pending_bank, false, R, st, ignored);
+                        }
+                        return false;
+                    }
+                    if (pending) {
+                        const bool allow_promote = (pending_il != il);
+                        if (!ops_->routed_complete_bank(pending_bank, allow_promote, R, st, err_)) return false;
+                        pending = false;
+                    }
+                    const size_t ro = (size_t) row_off[h];
+                    const int Rh = row_cnt[h];
+                    if (!ops_->routed_launch_bank(il, Rh, rw_ + ro * (size_t) g_.n_used,
+                                                  ffn_sum_ + ro * n, sh_out_ + ro * n, h, st, err_))
+                        return false;
+                    pending = true;
+                    pending_bank = h;
+                    pending_il = il;
+                }
+            }
+            if (pending) {
+                if (!ops_->routed_complete_bank(pending_bank, /*allow_promote=*/true, R, st, err_)) return false;
+            }
+            return true;
+        }
+    }
+
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross

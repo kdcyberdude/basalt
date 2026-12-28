@@ -460,13 +460,22 @@ bool KernelOps::ensure_tier(std::string& err) {
 
 // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
-    if (ex_xq_ && !ex_xf32_) {
-        stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
+    stage_rows_bank(T, x, 0, stream);
+}
+
+void KernelOps::stage_rows_bank(int T, const float* x, int bank, void* stream) {
+    const int half = m_.batch_rows() / 2;
+    const size_t tok_off = bank == 0 ? 0u : (size_t) half;
+    float* dst_h = d_x_host_ + tok_off * (size_t) g_.n_embd;
+    void* dst_xq = ex_xq_ ? (void*) ((uint8_t*) ex_xq_ + (bank == 0 ? 0u : kernels::native_q8_1_bytes(g_.n_embd, half))) : nullptr;
+    float* dst_xf32 = ex_xf32_ ? ((float*) ex_xf32_ + tok_off * (size_t) g_.n_embd) : nullptr;
+    if (dst_xq && !dst_xf32) {
+        stage_rows_q8_1(x, dst_h, dst_xq, T, g_.n_embd, stream);
         return;
     }
-    copy_rows(x, d_x_host_, T * g_.n_embd, stream);
-    if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
-    if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
+    copy_rows(x, dst_h, T * g_.n_embd, stream);
+    if (dst_xq) kernels::quantize_q8_1_rows(x, T, g_.n_embd, dst_xq, stream);
+    if (dst_xf32) kernels::exl3_copy_rows(x, dst_xf32, (int64_t) T * g_.n_embd, stream);
 }
 
 bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,

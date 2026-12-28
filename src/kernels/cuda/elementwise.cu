@@ -244,7 +244,7 @@ __global__ void wait_words_mask_kernel(const uint32_t* words, uint32_t mask, uin
     uint32_t m = mask;
     while (m != 0u) {
         const int bit = __ffs((int) m) - 1;
-        while (doorbell_load_relaxed(words + bit) != value) spin_pause();
+        while ((int32_t) (doorbell_load_relaxed(words + bit) - value) < 0) spin_pause();
         m &= (m - 1u);
     }
     cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
