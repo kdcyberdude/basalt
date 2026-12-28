@@ -41,7 +41,7 @@ namespace basalt::models::deepseek41 {
 namespace ops_kernels_detail {
 
 constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
-constexpr uint64_t kStqModuleRoom = 6ull << 27; // STQ/EXL3 module + multi-session decode-graph headroom on GPU 0
+constexpr uint64_t kStqModuleRoom = 10ull << 27; // STQ/EXL3 module + multi-session c32 decode-graph + peer_acc headroom on GPU 0
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
 struct ExpertPlan {
     unsigned long long ptr[8];
@@ -140,8 +140,11 @@ struct CardScratch {
     void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
     kernels::Exl3ExpertDesc* d_v8_descs = nullptr;
     float* ex_rows = nullptr;
+    float* ex_peer_acc = nullptr;                    // [n_peers][ex_peer_acc_rows][n_embd] pre-weighted peer partials
+    int ex_peer_acc_rows = 0;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    float *h_w = nullptr, *d_w_host = nullptr;       // mapped routing weights staged right before h_ids
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
@@ -301,6 +304,12 @@ public:
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
+    void stage_ids_weights(int T, const int32_t* ids, const float* w, void* stream) override {
+        if (d_w_host_ != nullptr && w != nullptr)
+            copy_ids_and_weights(ids, w, d_ids_host_, d_w_host_, T * g_.n_used, stream);
+        else
+            copy_words(ids, d_ids_host_, T * g_.n_used, stream);
+    }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
     bool routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,
@@ -374,9 +383,12 @@ private:
     const kernels::Exl3ExpertDesc* d_v8_descs_ = nullptr;
     bool has_v8_dev_ = false;
     float* ex_rows_ = nullptr;
+    float* ex_peer_acc_ = nullptr;
+    int ex_peer_acc_rows_ = 0;
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
+    float *h_w_ = nullptr, *d_w_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;

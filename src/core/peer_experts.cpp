@@ -105,6 +105,8 @@ void PeerExperts::close() {
     fsrc_ = nullptr;
     rows_map_ = nullptr;
     p2p_rows_ = nullptr;
+    p2p_peer_acc_ = nullptr;
+    p2p_peer_acc_rows_ = 0;
     p2p_join_ = nullptr;
     d_scatter_done_ = nullptr;
     p2p_device_ = -1;
@@ -117,6 +119,7 @@ void PeerExperts::close() {
     armed_ = false;
     armed_stq_ = false;
     armed_stq_graph_ = false;
+    armed_p2p_reduce_ = false;
     armed_layer_ = 0;
     queued_ = false;
     plan_experts_.clear();
@@ -270,22 +273,30 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     return true;
 }
 
-bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join) {
+bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join,
+                                    float* dst_peer_acc, int64_t peer_acc_rows) {
     if (device_ < 0 || dst_device < 0 || dst_device == device_ || dst_rows == nullptr || go_map_ == nullptr ||
         n_embd_ <= 0 || (n_embd_ & 3) != 0 || armed_)
         return false;
     if (((uintptr_t) dst_rows & 15) != 0 || (dst_join != nullptr && ((uintptr_t) dst_join & 3) != 0))
         return false;
+    if (dst_peer_acc != nullptr && (((uintptr_t) dst_peer_acc & 15) != 0 || peer_acc_rows <= 0))
+        dst_peer_acc = nullptr;
     if (!can_access_peer(device_, dst_device)) return false;
     On on(device_);
     std::string e;
     if (queued_ && !idle(e)) return false;
-    // Preload the fused scatter+signal (and standalone signal for fetched/STQ) kernels before any share waits behind go_map_.
+    // Preload the fused scatter+signal, reduce-scatter+signal, and standalone signal kernels before any share waits behind go_map_.
     const int32_t* none = (const int32_t*) (go_map_ + 8);
     const Meta dm(d_meta_, 1);
     if (dst_join != nullptr && d_scatter_done_ != nullptr) {
         basalt::kernels::scatter_rows_f32_signal(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none,
                                                  d_scatter_done_, dst_join, (const uint32_t*) none);
+        if (dst_peer_acc != nullptr) {
+            basalt::kernels::reduce_scatter_weighted_f32_signal(
+                d_out_, dst_peer_acc, dm.gu_idx, dm.gu_idx + 1, dm.d_idx, (const float*) dm.dn_off, none, 1, n_embd_,
+                stream_, d_scatter_done_, dst_join, (const uint32_t*) none);
+        }
         basalt::kernels::signal_word_if_nonzero(dst_join, (const uint32_t*) none, stream_);
     } else {
         basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none);
@@ -298,6 +309,8 @@ bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* d
         return false;
     }
     p2p_rows_ = dst_rows;
+    p2p_peer_acc_ = (dst_join != nullptr && d_scatter_done_ != nullptr) ? dst_peer_acc : nullptr;
+    p2p_peer_acc_rows_ = p2p_peer_acc_ != nullptr ? peer_acc_rows : 0;
     p2p_join_ = dst_join;
     p2p_device_ = dst_device;
     return true;

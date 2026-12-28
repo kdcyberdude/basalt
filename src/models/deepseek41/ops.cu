@@ -32,16 +32,25 @@ __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, flo
     out[i] = s;
 }
 
-__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
+__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add,
+                            const float* peer_acc, int peer_stride, uint32_t peer_mask) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) v[k] = k < n_rows ? r.p[k][i] : 0.f;   // all loads in flight before the sum
+    for (int k = 0; k < 8; ++k) v[k] = (k < n_rows && r.p[k] != nullptr) ? r.p[k][i] : 0.f;
     float s = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k)
-        if (k < n_rows) s += w[k] * v[k];
+        if (k < n_rows && r.p[k] != nullptr) s += w[k] * v[k];
+    if (peer_acc) {
+        uint32_t pm = peer_mask;
+        while (pm) {
+            const int c = __ffs(pm) - 1;
+            pm &= pm - 1u;
+            s += peer_acc[(size_t) c * peer_stride * n + i];
+        }
+    }
     out[i] = add ? s + add[i] : s;
 }
 
@@ -51,15 +60,19 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
     const int t = blockIdx.y;
     const int base = t * n_rows;
     float v[8];
+    uint8_t active = 0u;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         if (k < n_rows) {
             const int idx = base + k;
             const uint32_t kind = (r.kind[idx >> 2] >> ((idx & 3) * 2)) & 3u;
-            const float* ptr = kind == 0u ? (r.dev_rows + (size_t) idx * n)
-                             : kind == 1u ? (r.host_rows + (size_t) idx * n)
-                                          : r.zero_row;
-            v[k] = ptr[i];
+            if (kind != 2u) {
+                const float* ptr = kind == 0u ? (r.dev_rows + (size_t) idx * n) : (r.host_rows + (size_t) idx * n);
+                v[k] = ptr[i];
+                active |= (uint8_t) (1u << k);
+            } else {
+                v[k] = 0.f;
+            }
         } else {
             v[k] = 0.f;
         }
@@ -67,7 +80,15 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
     float s = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k)
-        if (k < n_rows) s += w[base + k] * v[k];
+        if (active & (1u << k)) s += w[base + k] * v[k];
+    if (r.peer_acc) {
+        uint32_t pm = r.peer_mask[t];
+        while (pm) {
+            const int c = __ffs(pm) - 1;
+            pm &= pm - 1u;
+            s += r.peer_acc[((size_t) c * r.peer_stride + t) * n + i];
+        }
+    }
     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
 }
 
@@ -75,6 +96,16 @@ __global__ void k_copy_words(const int* src, int* dst, int n) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void k_copy_ids_weights(const int32_t* __restrict__ ids, const float* __restrict__ w,
+                                   int32_t* __restrict__ dst_ids, float* __restrict__ dst_w, int n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst_w[i] = w[i];
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst_ids[i] = ids[i];
 }
 
 template <int N>
@@ -228,6 +259,10 @@ void copy_words(const void* src, void* dst, int n_words, void* stream) {
                         n_words);
 }
 
+void copy_ids_and_weights(const int32_t* ids, const float* w, int32_t* dst_ids, float* dst_w, int n, void* stream) {
+    kernels::launch_pdl(k_copy_ids_weights, dim3(1), dim3(64), 0, (cudaStream_t) stream, ids, w, dst_ids, dst_w, n);
+}
+
 void put_words(const void* src, void* dst, int n_words, void* stream) {
     if (n_words <= kPutWords) {
         PutWords<kPutWords> s{};
@@ -270,8 +305,9 @@ void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, v
 }
 
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
-                           const float* add) {
-    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+                           const float* add, const float* peer_acc, int peer_stride, uint32_t peer_mask) {
+    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, peer_acc, peer_stride,
+                                                                    peer_mask);
 }
 
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {

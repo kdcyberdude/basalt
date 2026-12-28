@@ -124,6 +124,14 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
 /// `*sig_dst` with system-scope release ordering. Graph-safe across repeated launches.
 void scatter_rows_f32_signal(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                              const int32_t* count, uint32_t* done_cnt, uint32_t* sig_dst, const uint32_t* sig_val);
+/// Fused per-peer weighted partial reduction + P2P scatter + completion signal: for each active token `a < *n_act_ptr`,
+/// computes `dst_acc[act_tok[a]] = sum_{j = tstart[a]}^{tstart[a+1]-1} w_row[tok_rows[j]] * src[tok_rows[j]]` in FP32
+/// and writes a single coalesced `float4` row per active token directly over P2P, then signals `*sig_dst = *sig_val`
+/// (if nonzero) with system-scope release ordering once the final active block finishes. Graph-safe.
+void reduce_scatter_weighted_f32_signal(const float* src, float* dst_acc, const int32_t* act_tok, const int32_t* tstart,
+                                        const int32_t* tok_rows, const float* w_row, const int32_t* n_act_ptr,
+                                        int64_t max_tok, int64_t width, void* stream, uint32_t* done_cnt,
+                                        uint32_t* sig_dst, const uint32_t* sig_val);
 /// When `*val_ptr != 0` (device word), flushes prior writes to system scope and writes `*val_ptr` to `*dst` with
 /// system-scope release ordering so another GPU's `wait_word(dst, ...)` observes every prior scatter without a host
 /// round-trip.  When `*val_ptr == 0`, leaves `*dst` untouched.

@@ -18,6 +18,10 @@ void add(const float* a, const float* b, float* out, int n, void* stream);
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);
 
+/// Copies `n` routing weights `w` to mapped `dst_w`, fences to system scope, then copies `n` expert ids `ids` to mapped
+/// `dst_ids`, guaranteeing all weights are host-visible once the host sees all ids land.
+void copy_ids_and_weights(const int32_t* ids, const float* w, int32_t* dst_ids, float* dst_w, int n, void* stream);
+
 /// Words one put_words launch carries; longer puts step through kPutWordsMid or kPutWordsWide.
 constexpr int kPutWords = 256;
 constexpr int kPutWordsMid = 1024;
@@ -43,19 +47,23 @@ struct RowPtrs {
     const float* p[8];
 };
 
-/// out[i] = sum_k w[k] * r.p[k][i] for k < n_rows (the same order of summation as weighted_sum_rows).
+/// out[i] = sum_k w[k] * r.p[k][i] for k < n_rows (skipping null pointers) + optional pre-weighted peer partials.
 /// With `add` set, out[i] = (sum) + add[i].
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
-                           const float* add = nullptr);
+                           const float* add = nullptr, const float* peer_acc = nullptr, int peer_stride = 0,
+                           uint32_t peer_mask = 0u);
 
 /// Compact row-source descriptor of a window: each entry r = t * n_rows + k selects one of 3 bases via 2 bits in
-/// `kind` (0 = dev_rows + r * n, 1 = host_rows + r * n, 2 = zero_row). Fits 1,280 entries (160 rows x 8) in 344 bytes.
+/// `kind` (0 = dev_rows + r * n, 1 = host_rows + r * n, 2 = skip / zero / folded into peer_acc).
 constexpr int kWindowRowPtrs = 1280;
 struct WindowRowPtrs {
     const float* dev_rows = nullptr;
     const float* host_rows = nullptr;
     const float* zero_row = nullptr;
+    const float* peer_acc = nullptr;
+    int peer_stride = 0;
     uint8_t kind[(kWindowRowPtrs + 3) / 4] = {};
+    uint8_t peer_mask[kWindowRowPtrs / 8] = {};
 
     void set(int r, uint8_t src_kind) {
         kind[r >> 2] = (uint8_t) ((kind[r >> 2] & ~(3u << ((r & 3) * 2))) | ((src_kind & 3u) << ((r & 3) * 2)));

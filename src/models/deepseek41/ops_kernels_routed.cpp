@@ -46,6 +46,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
     }
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
+    bool peer_reduce[PeerArmAll::kMax] = {};
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
@@ -57,10 +58,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                 core::PeerExperts* p = tier_->peers()[(size_t) c].get();
                 if (!p->arm(limited, h_x_, T, K, pgroups, err)) return false;
                 armed.add(p);
+                peer_reduce[c] = p->armed_p2p_reduce();
             }
         } else {
             if (!single_peer->arm(limited, h_x_, T, K, pgroups, err)) return false;
             armed.add(single_peer);
+            peer_reduce[0] = single_peer->armed_p2p_reduce();
         }
     }
     await_ids(st, T * K);
@@ -145,7 +148,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             core::PeerExperts* p = tier_->peers()[(size_t) c].get();
             armed.disarm(c);
             if (!peer_has_work[c]) {
-                if (!p->raise(tl, nullptr, nullptr, err, 0)) return false;
+                if (!p->raise(tl, nullptr, nullptr, err, 0, nullptr)) return false;
                 continue;
             }
             int32_t kind[kLookupK] = {};
@@ -153,13 +156,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                 const int u = uidx[r];
                 kind[r] = (lk.peer[u] && u_pcard[u] == c) ? (lk.fetched[u] ? 3 : 2) : 0;
             }
-            if (!p->raise(tl, h_ids_, kind, err, p2p_join ? peer_seq : 0)) return false;
+            if (!p->raise(tl, h_ids_, kind, err, p2p_join ? peer_seq : 0, h_w_)) return false;
         }
     } else if (single_peer) {
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
         armed.disarm(0);
-        if (!single_peer->raise(tl, h_ids_, kind, err, p2p_join ? peer_seq : 0)) return false;
+        if (!single_peer->raise(tl, h_ids_, kind, err, p2p_join ? peer_seq : 0, h_w_)) return false;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -422,12 +425,27 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     rp.dev_rows = ex_rows_;
     rp.host_rows = d_rows_;
     rp.zero_row = tier_->zero_row();
+    const int single_pc = (!split_peers && single_peer) ? tier_->peer_card_index(tl) : -1;
+    bool any_peer_reduced = false;
     for (int r = 0; r < T * K; ++r) {
         const int u = uidx[r];
+        const bool peer_res_red = lk.peer[u] && !lk.fetched[u] &&
+            (split_peers ? (u_pcard[u] >= 0 && peer_reduce[u_pcard[u]]) : (single_pc >= 0 && peer_reduce[0]));
+        if (peer_res_red) {
+            const int pc = split_peers ? (int) u_pcard[u] : single_pc;
+            rp.peer_mask[r / K] |= (uint8_t) (1u << pc);
+            any_peer_reduced = true;
+            rp.set(r, 2u);
+            continue;
+        }
         const bool peer_p2p = lk.peer[u] && (split_peers ? (u_pcard[u] >= 0 && tier_->peers()[(size_t) u_pcard[u]]->p2p_output())
                                                          : p2p_direct);
         const uint8_t kind = (lk.dev[u] || peer_p2p) ? 0u : (lk.dropped[u] ? 2u : 1u);
         rp.set(r, kind);
+    }
+    if (any_peer_reduced) {
+        rp.peer_acc = ex_peer_acc_;
+        rp.peer_stride = ex_peer_acc_rows_;
     }
     if (p2p_join) {
         if (split_peers) {
@@ -550,6 +568,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         }
     }
     tier_->pump(tl, 0);
+    bool peer_reduce[PeerArmAll::kMax] = {};
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
@@ -559,10 +578,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 core::PeerExperts* p = tier_->peers()[(size_t) c].get();
                 if (!p->arm(limited, h_x_, 1, K, pgroups, err)) return false;
                 armed.add(p);
+                peer_reduce[c] = p->armed_p2p_reduce();
             }
         } else {
             if (!single_peer->arm(limited, h_x_, 1, K, pgroups, err)) return false;
             armed.add(single_peer);
+            peer_reduce[0] = single_peer->armed_p2p_reduce();
         }
     }
     if (shared_out) await_ids(st, K);
@@ -622,18 +643,18 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
             core::PeerExperts* p = tier_->peers()[(size_t) c].get();
             armed.disarm(c);
             if (!peer_has_work[c]) {
-                if (!p->raise(tl, nullptr, nullptr, err, 0)) return false;
+                if (!p->raise(tl, nullptr, nullptr, err, 0, nullptr)) return false;
                 continue;
             }
             int32_t kind[kLookupK] = {};
             for (int k = 0; k < K; ++k) kind[k] = (lk.peer[k] && k_pcard[k] == c) ? (lk.fetched[k] ? 3 : 2) : 0;
-            if (!p->raise(tl, lk.experts, kind, err, p2p_join ? peer_seq : 0)) return false;
+            if (!p->raise(tl, lk.experts, kind, err, p2p_join ? peer_seq : 0, h_w_)) return false;
         }
     } else if (single_peer) {
         int32_t kind[kLookupK] = {};
         for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
         armed.disarm(0);
-        if (!single_peer->raise(tl, lk.experts, kind, err, p2p_join ? peer_seq : 0)) return false;
+        if (!single_peer->raise(tl, lk.experts, kind, err, p2p_join ? peer_seq : 0, h_w_)) return false;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
@@ -896,11 +917,21 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the sum goes out now, behind the word the host writes once the CPU's and the second cards' rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     RowPtrs rp{};
+    const int single_pc = (!split_peers && single_peer) ? tier_->peer_card_index(tl) : -1;
+    uint32_t peer_mask = 0u;
     for (int k = 0; k < K; ++k) {
+        const bool peer_res_red = lk.peer[k] && !lk.fetched[k] &&
+            (split_peers ? (k_pcard[k] >= 0 && peer_reduce[k_pcard[k]]) : (single_pc >= 0 && peer_reduce[0]));
+        if (peer_res_red) {
+            const int pc = split_peers ? (int) k_pcard[k] : single_pc;
+            peer_mask |= (1u << pc);
+            rp.p[k] = nullptr;
+            continue;
+        }
         const bool peer_p2p = lk.peer[k] && (split_peers ? (k_pcard[k] >= 0 && tier_->peers()[(size_t) k_pcard[k]]->p2p_output())
                                                          : p2p_direct);
         rp.p[k] = (lk.dev[k] || peer_p2p) ? ex_rows_ + (size_t) k * g_.n_embd
-                                          : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+                                          : lk.dropped[k] ? nullptr : d_rows_ + (size_t) k * g_.n_embd;
     }
     if (p2p_join) {
         if (split_peers) {
@@ -917,7 +948,8 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out, peer_mask ? ex_peer_acc_ : nullptr,
+                          ex_peer_acc_rows_, peer_mask);
     bool overlap_ok = true;
     if (overlap_fn_) {
         auto fn = overlap_fn_;

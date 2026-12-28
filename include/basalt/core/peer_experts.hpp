@@ -97,13 +97,16 @@ public:
     /// `dst_rows` on `dst_device` instead of mapped host rows, and (when `dst_join` is non-null) write the nonzero
     /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed.  Returns true if
     /// direct P2P output was enabled; leaves the mapped host fallback active otherwise.
-    bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
+    bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr,
+                           float* dst_peer_acc = nullptr, int64_t peer_acc_rows = 0);
     bool p2p_output() const { return p2p_rows_ != nullptr; }
     bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
+    bool armed_p2p_reduce() const { return armed_p2p_reduce_; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
-    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
+    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0,
+               const float* weights = nullptr);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -295,6 +298,8 @@ private:
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
     float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
+    float* p2p_peer_acc_ = nullptr;                   ///< optional per-peer P2P weighted partial accumulator [peer_acc_rows][n_embd]
+    int64_t p2p_peer_acc_rows_ = 0;                   ///< row capacity of p2p_peer_acc_
     uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
     uint32_t* d_scatter_done_ = nullptr;              ///< device atomic block counter for fused scatter+signal
     int p2p_device_ = -1;
@@ -308,7 +313,7 @@ private:
         int64_t n_tok = 0, k = 0, eff_groups = 0;
         int gu_type = 0, up_type = 0, d_type = 0;
         float swiglu_limit = 0.0f, gate_softcap = 0.0f, up_softcap = 0.0f, relu2_cap = 0.0f;
-        bool gelu = false, p2p_out = false, p2p_sig = false, tile = false, stq_v8 = false;
+        bool gelu = false, p2p_out = false, p2p_sig = false, p2p_reduce = false, tile = false, stq_v8 = false;
         const float* x_host = nullptr;
         bool operator==(const ArmGraphKey& o) const {
             return n_tok == o.n_tok && k == o.k && eff_groups == o.eff_groups &&
@@ -316,7 +321,7 @@ private:
                    swiglu_limit == o.swiglu_limit && gate_softcap == o.gate_softcap &&
                    up_softcap == o.up_softcap && relu2_cap == o.relu2_cap &&
                    gelu == o.gelu && p2p_out == o.p2p_out && p2p_sig == o.p2p_sig &&
-                   tile == o.tile && stq_v8 == o.stq_v8 && x_host == o.x_host;
+                   p2p_reduce == o.p2p_reduce && tile == o.tile && stq_v8 == o.stq_v8 && x_host == o.x_host;
         }
     };
     std::vector<std::pair<ArmGraphKey, cudaGraphExec_t>> arm_graphs_;
@@ -324,6 +329,7 @@ private:
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     bool armed_stq_graph_ = false;                    ///< the armed STQ share uses CUDA-graph-captured v8_dev dispatch
+    bool armed_p2p_reduce_ = false;                   ///< the armed share reduces resident outputs per token into p2p_peer_acc_
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;

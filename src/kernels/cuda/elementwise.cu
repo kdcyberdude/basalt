@@ -371,6 +371,70 @@ __global__ void scatter_rows_signal_kernel(const float4* __restrict__ src, float
         }
     }
 }
+__global__ void reduce_scatter_weighted_signal_kernel(const float4* __restrict__ src, float4* __restrict__ dst_acc,
+                                                      const int32_t* __restrict__ act_tok,
+                                                      const int32_t* __restrict__ tstart,
+                                                      const int32_t* __restrict__ tok_rows,
+                                                      const float* __restrict__ w_row,
+                                                      const int32_t* __restrict__ n_act_ptr, int64_t max_tok,
+                                                      int64_t w4, uint32_t* done_cnt, uint32_t* sig_dst,
+                                                      const uint32_t* __restrict__ sig_val) {
+    const int32_t raw_n = n_act_ptr ? *n_act_ptr : (int32_t) max_tok;
+    const int64_t n_act = raw_n < 0 ? 0 : (raw_n > max_tok ? max_tok : (int64_t) raw_n);
+    if (n_act == 0) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            const uint32_t val = *sig_val;
+            if (val != 0u) doorbell_store_release(sig_dst, val);
+        }
+        return;
+    }
+    const unsigned active_blocks = (unsigned) (n_act < (int64_t) gridDim.x ? n_act : (int64_t) gridDim.x);
+    if (blockIdx.x >= active_blocks) return;
+    for (int64_t a = (int64_t) blockIdx.x; a < n_act; a += (int64_t) active_blocks) {
+        const int32_t t = act_tok[a];
+        const int32_t j0 = tstart[a];
+        const int32_t j1 = tstart[a + 1];
+        float4* d = dst_acc + (int64_t) t * w4;
+        if (j0 + 1 == j1) {
+            const int32_t r = tok_rows[j0];
+            const float wr = w_row[r];
+            const float4* s = src + (int64_t) r * w4;
+            for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) {
+                const float4 v = s[i];
+                d[i] = make_float4(wr * v.x, wr * v.y, wr * v.z, wr * v.w);
+            }
+        } else {
+            for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) {
+                float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+                for (int32_t j = j0; j < j1; ++j) {
+                    const int32_t r = tok_rows[j];
+                    const float wr = w_row[r];
+                    const float4 v = src[(int64_t) r * w4 + i];
+                    acc.x = fmaf(wr, v.x, acc.x);
+                    acc.y = fmaf(wr, v.y, acc.y);
+                    acc.z = fmaf(wr, v.z, acc.z);
+                    acc.w = fmaf(wr, v.w, acc.w);
+                }
+                d[i] = acc;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        if (active_blocks == 1u) {
+            const uint32_t val = *sig_val;
+            if (val != 0u) doorbell_store_release(sig_dst, val);
+        } else {
+            const unsigned arrived = atomicAdd(done_cnt, 1u) + 1u;
+            if (arrived == active_blocks) {
+                *done_cnt = 0u;
+                const uint32_t val = *sig_val;
+                if (val != 0u) doorbell_store_release(sig_dst, val);
+            }
+        }
+    }
+}
 __global__ void signal_word_if_nonzero_kernel(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
     signal_word_if_nonzero_stage(dst, val_ptr);
 }
@@ -403,6 +467,23 @@ void scatter_rows_f32_signal(const float* src, float* dst, const int32_t* rows, 
     scatter_rows_signal_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
         (const float4*) src, (float4*) dst, rows, n, width / 4, count, done_cnt, sig_dst, sig_val);
     check_launch("scatter_rows_f32_signal");
+}
+void reduce_scatter_weighted_f32_signal(const float* src, float* dst_acc, const int32_t* act_tok, const int32_t* tstart,
+                                        const int32_t* tok_rows, const float* w_row, const int32_t* n_act_ptr,
+                                        int64_t max_tok, int64_t width, void* stream, uint32_t* done_cnt,
+                                        uint32_t* sig_dst, const uint32_t* sig_val) {
+    if (max_tok <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst_acc & 15) != 0 || ((uintptr_t) src & 15) != 0 ||
+        done_cnt == nullptr || sig_dst == nullptr || sig_val == nullptr ||
+        ((uintptr_t) done_cnt & 3) != 0 || ((uintptr_t) sig_dst & 3) != 0 || ((uintptr_t) sig_val & 3) != 0) {
+        basalt::log::error("basalt", "reduce_scatter_weighted_f32_signal: alignment/width precondition failed");
+        std::exit(1);
+    }
+    const unsigned grid = (unsigned) (max_tok < 64 ? max_tok : 64);
+    reduce_scatter_weighted_signal_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        (const float4*) src, (float4*) dst_acc, act_tok, tstart, tok_rows, w_row, n_act_ptr, max_tok, width / 4,
+        done_cnt, sig_dst, sig_val);
+    check_launch("reduce_scatter_weighted_f32_signal");
 }
 void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
     if (dst == nullptr || val_ptr == nullptr) return;

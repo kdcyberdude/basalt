@@ -356,6 +356,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             armed_ = true;
             armed_stq_ = true;
             armed_stq_graph_ = false;
+            armed_p2p_reduce_ = false;
             armed_tok_ = n_tok;
             armed_k_ = k;
             armed_L_ = L;
@@ -385,6 +386,11 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             if (p2p_rows_ != nullptr && p2p_join_ != nullptr && d_scatter_done_ != nullptr) {
                 basalt::kernels::scatter_rows_f32_signal(d_out_, p2p_rows_, dm.out_row, 1, n_embd_, s, none,
                                                          d_scatter_done_, p2p_join_, (const uint32_t*) none);
+                if (p2p_peer_acc_ != nullptr) {
+                    basalt::kernels::reduce_scatter_weighted_f32_signal(
+                        d_out_, p2p_peer_acc_, dm.gu_idx, dm.gu_idx + 1, dm.d_idx, (const float*) dm.dn_off, none, 1,
+                        n_embd_, s, d_scatter_done_, p2p_join_, (const uint32_t*) none);
+                }
             } else {
                 basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, 1, n_embd_, s,
                                                   none);
@@ -429,9 +435,12 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         : std::min(cap, std::max<int64_t>(1, grid_groups < 0 ? -grid_groups : std::max(grid_groups, policy_groups)));
     const bool p2p_out = p2p_rows_ != nullptr;
     const bool p2p_sig = p2p_out && p2p_join_ != nullptr;
+    const bool use_p2p_reduce = use_stq_graph && p2p_sig && d_scatter_done_ != nullptr && p2p_peer_acc_ != nullptr &&
+                                n_tok > 0 && n_tok <= p2p_peer_acc_rows_ && n_tok <= 160 && k >= 3;
+    armed_p2p_reduce_ = use_p2p_reduce;
     const ArmGraphKey gkey{n_tok, k, eff_groups, L.gu_type, L.up_type, L.d_type, L.swiglu_limit,
-                           L.gate_softcap, L.up_softcap, L.relu2_cap, L.gelu, p2p_out, p2p_sig, use_tile,
-                           use_stq_graph, x_host_};
+                           L.gate_softcap, L.up_softcap, L.relu2_cap, L.gelu, p2p_out, p2p_sig, use_p2p_reduce,
+                           use_tile, use_stq_graph, x_host_};
     auto emit_body = [&](bool for_graph) {
         if (for_graph) {
             basalt::kernels::doorbell_wait(go_map_, go_map_ + 1, s);
@@ -440,8 +449,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         }
         if (use_stq_graph) {
             const int tok_mask_off = (int) ((const uint32_t*) (dm.count + 3) - (const uint32_t*) d_meta_);
+            const int copy_words = use_p2p_reduce ? dm.full_words : (dm.base_words + (int) cap);
             basalt::kernels::exl3_copy_rows_meta(x_map_, n_tok, n_embd_, d_x_, meta_map_, d_meta_,
-                                                 dm.base_words + (int) cap, s, tok_mask_off);
+                                                 copy_words, s, tok_mask_off);
             basalt::kernels::PdlScope peer_plain(false);
             basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_v8_descs_, (const int32_t*) dm.vec_off,
                                                         dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_x_,
@@ -459,7 +469,11 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                                                    d_out_, s, eff_groups);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        if (p2p_sig && d_scatter_done_ != nullptr) {
+        if (use_p2p_reduce) {
+            basalt::kernels::reduce_scatter_weighted_f32_signal(
+                d_out_, p2p_peer_acc_, dm.gu_idx, dm.gu_idx + n_tok, dm.d_idx, (const float*) dm.dn_off, dm.out_row,
+                n_tok, n_embd_, s, d_scatter_done_, p2p_join_, (const uint32_t*) (dm.count + 2));
+        } else if (p2p_sig && d_scatter_done_ != nullptr) {
             basalt::kernels::scatter_rows_f32_signal(d_out_, p2p_rows_, dm.out_row, cap, n_embd_, s, dm.count + 1,
                                                      d_scatter_done_, p2p_join_, (const uint32_t*) (dm.count + 2));
         } else {
@@ -507,11 +521,46 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     return true;
 }
 
-bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val) {
+bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val,
+                        const float* weights) {
     if (!armed_) return true;
     int groups = 0, rows = 0;
     const int64_t cap = armed_tok_ * armed_k_;
     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
+    if (armed_p2p_reduce_) {
+        const Meta hm(h_meta_, cap);
+        if (!ok || rows == 0) {
+            hm.out_row[0] = 0;
+        } else if (weights == nullptr) {
+            err = "peer experts: missing routing weights for armed p2p partial reduction";
+            ok = false;
+            hm.out_row[0] = 0;
+        } else {
+            auto* w_row = reinterpret_cast<float*>(hm.dn_off);
+            int32_t t_cnt[160] = {};
+            int32_t t_pos[160] = {};
+            for (int r = 0; r < rows; ++r) {
+                w_row[r] = weights[row_of_[(size_t) r]];
+                ++t_cnt[hm.tok[r]];
+            }
+            int32_t* act_tok = hm.gu_idx;
+            int32_t* tstart = hm.gu_idx + armed_tok_;
+            int32_t* tok_rows = hm.d_idx;
+            int32_t n_act = 0;
+            int32_t run = 0;
+            for (int t = 0; t < (int) armed_tok_; ++t) {
+                if (t_cnt[t] == 0) continue;
+                act_tok[n_act] = t;
+                tstart[n_act] = run;
+                t_pos[t] = run;
+                run += t_cnt[t];
+                ++n_act;
+            }
+            tstart[n_act] = run;
+            for (int r = 0; r < rows; ++r) tok_rows[t_pos[hm.tok[r]]++] = r;
+            hm.out_row[0] = n_act;
+        }
+    }
     if (ok && scratch_used_ > 0) ok = plan_fetched(layer, ids, cap, kind, err);
     if (ok) {
         const Meta hm(h_meta_, cap);

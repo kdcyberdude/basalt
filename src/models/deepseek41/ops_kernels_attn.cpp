@@ -352,13 +352,15 @@ bool KernelOps::ensure_staging(std::string& err) {
         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
-        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
+        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, 2 * kLookupK * 4, kMapped) ||
             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
         }
+        c.h_w = reinterpret_cast<float*>(c.h_ids + kLookupK);
+        c.d_w_host = reinterpret_cast<float*>(c.d_ids_host + kLookupK);
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
@@ -381,9 +383,13 @@ bool KernelOps::ensure_staging(std::string& err) {
     d_plan_host_ = sc_->d_plan_host;
     h_ids_ = sc_->h_ids;
     d_ids_host_ = sc_->d_ids_host;
+    h_w_ = sc_->h_w;
+    d_w_host_ = sc_->d_w_host;
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
     d_peer_join_ = sc_->d_peer_join;
+    ex_peer_acc_ = sc_->ex_peer_acc;
+    ex_peer_acc_rows_ = sc_->ex_peer_acc_rows;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
@@ -412,6 +418,8 @@ bool KernelOps::ensure_tier(std::string& err) {
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
         tier_ = shared.tier;
+        ex_peer_acc_ = sc_->ex_peer_acc;
+        ex_peer_acc_rows_ = sc_->ex_peer_acc_rows;
         return true;
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
@@ -424,10 +432,25 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
-    for (size_t c = 0; c < t->peers().size(); ++c) {
+    const size_t n_peers = t->peers().size();
+    if (!sc_->ex_peer_acc && n_peers > 0 && n_peers <= 8 && rows > 0 && rows <= 160 && sc_->has_exl3) {
+        const size_t acc_bytes = n_peers * (size_t) rows * (size_t) g_.n_embd * sizeof(float);
+        if (sc_->alloc((void**) &sc_->ex_peer_acc, acc_bytes)) {
+            sc_->ex_peer_acc_rows = rows;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    ex_peer_acc_ = sc_->ex_peer_acc;
+    ex_peer_acc_rows_ = sc_->ex_peer_acc_rows;
+    for (size_t c = 0; c < n_peers; ++c) {
         const auto& peer = t->peers()[c];
-        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_ + c)) {
-            basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());
+        float* peer_acc = (ex_peer_acc_ != nullptr && ex_peer_acc_rows_ > 0)
+            ? ex_peer_acc_ + c * (size_t) ex_peer_acc_rows_ * (size_t) g_.n_embd
+            : nullptr;
+        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_ + c, peer_acc, ex_peer_acc_rows_)) {
+            basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter%s enabled",
+                              peer->device(), peer_acc ? " + weighted partial reduction" : "");
         }
     }
     tier_ = t;
@@ -450,7 +473,7 @@ bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const
                     std::string& err) {
     if (!ensure_tier(err)) return false;
     stage_rows(1, x, stream);
-    stage_ids(1, ids, stream);
+    stage_ids_weights(1, ids, w, stream);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 
