@@ -1,7 +1,31 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+
 namespace basalt::models::deepseek41 {
+
+namespace {
+bool stq_prefill_tc_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_STQ_PREFILL_TC");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+int64_t stq_prefill_tc_row_cutoff(int dev) {
+    static std::atomic<int> cc_major[16]{};
+    if (dev < 0 || dev >= 16) return 448;
+    int m = cc_major[dev].load(std::memory_order_relaxed);
+    if (m == 0) {
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || m <= 0) m = 8;
+        cc_major[dev].store(m, std::memory_order_relaxed);
+    }
+    return (m >= 12) ? 448 : 768;
+}
+}  // namespace
 
 bool PrefillFfnImpl::acquire_bank(size_t bank, std::string& err) {
     auto& fence = file_free_[bank];
@@ -305,11 +329,19 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
             return rank;
         };
-        const double dq_bytes = 2.0 * (double) (3ull * (uint64_t) n * (uint64_t) ff * 2ull); // write + read FP16 weights
+        const bool tc_on = stq_prefill_tc_enabled();
+        const double dq_bytes_fp16 = 2.0 * (double) (3ull * (uint64_t) n * (uint64_t) ff * 2ull);
+        const double dq_bytes_comp = (double) (3ull * (uint64_t) n * (uint64_t) ff) * 0.35;
         const double flops_per_row = 2.0 * 3.0 * (double) n * (double) ff;
         auto exp_sec = [&](size_t c, int64_t ne) -> double {
-            const auto [hbm, flops] = dev_stq_speed(msp[c]->peer_device());
-            const double t_dq = dq_bytes / hbm;
+            const int pdev = msp[c]->peer_device();
+            const auto [hbm, flops] = dev_stq_speed(pdev);
+            if (tc_on && ne <= stq_prefill_tc_row_cutoff(pdev)) {
+                const double t_base = dq_bytes_comp / hbm + 35e-6;
+                const double t_gemm = (flops_per_row * (double) ne) / (0.68 * flops);
+                return std::max(t_base, t_gemm) + 0.15 * std::min(t_base, t_gemm);
+            }
+            const double t_dq = dq_bytes_fp16 / hbm;
             const double t_gemm = (flops_per_row * (double) ne) / flops;
             // dequant on dq_st_ overlaps GEMM on comp_st_, with ~30% SM/HBM contention overhead.
             return std::max(t_dq, t_gemm) + 0.30 * std::min(t_dq, t_gemm);
@@ -982,7 +1014,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
     }
 
-    // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
+    // Phase 2: non-resident small experts (staged fused) and all large experts (fused PAIR1 TC or 2-stream FP16 dq+GEMM).
+    const int64_t main_tc_cut = stq_prefill_tc_row_cutoff(device_);
     for (size_t i = 0; i < other.size(); ++i) {
         const ActiveExp& ae = other[i];
         const int e = ae.e;
@@ -1062,6 +1095,26 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
                                          stq_fused_scr_, rows_, st, 1, limit);
             if (staged) cudaEventRecord(staged->done, st);
+            continue;
+        }
+        const size_t dq_gu_bytes = 2 * (size_t) ff * (size_t) n * sizeof(uint16_t);
+        const bool pair_tc = stq_prefill_tc_enabled() &&
+                             ne <= main_tc_cut &&
+                             kernels::cpu::stq_pair_supported(L.gu_type) &&
+                             kernels::cpu::stq_pair_supported(L.d_type) &&
+                             (((uintptr_t) blob_dev & 15u) == 0);
+        const int64_t tc_cap = pair_tc ? kernels::exl3_pair_prefill_tc_max_rows(dq_gu_bytes, n, ff) : 0;
+        if (tc_cap > 0) {
+            if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
+            for (int64_t r0 = 0; r0 < ne; r0 += tc_cap) {
+                const int nc = (int) std::min<int64_t>(tc_cap, ne - r0);
+                kernels::exl3_pair_expert_prefill_tc(
+                    L, blob_dev, x_f16_ ? (const void*) x_f16_ : (const void*) x, x_f16_ != nullptr,
+                    tok_all_ + pos + r0, nc, limit, (void*) dq_gu_[0],
+                    rows_ + (size_t) (pos + r0) * (size_t) n, nullptr, nullptr, nullptr, st);
+            }
+            if (staged) cudaEventRecord(staged->done, st);
+            cudaEventRecord(dq_free_[0], st);
             continue;
         }
         const int d = (int) (stq_dq_seq_++ & 1);

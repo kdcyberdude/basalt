@@ -96,4 +96,16 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
 
+/// Scratch bytes required by `exl3_pair_expert_prefill_tc` for `nc` token rows.
+size_t exl3_pair_prefill_tc_scratch_bytes(int64_t nc, int64_t n_embd, int64_t n_ff) noexcept;
+/// Largest row chunk `nc` whose `exl3_pair_prefill_tc_scratch_bytes` fits inside `scratch_bytes` (0 if none).
+int64_t exl3_pair_prefill_tc_max_rows(size_t scratch_bytes, int64_t n_embd, int64_t n_ff) noexcept;
+/// Fused in-register PAIR1 STQ -> FP16 Tensor-Core prefill expert pass (gate + up + clamped SwiGLU + down) without
+/// materializing dequantized FP16 weights in HBM. Reads `x` (FP16 if `x_is_f16`, else FP32) at rows `tok[0..nc)`.
+/// When `acc && w && pair`, fuses weighted accumulation directly into `acc[tok[r]] += w[pair[r]] * out[r]` (requires
+/// unique `tok[r]`); otherwise writes `nc` contiguous FP32 rows to `out`.
+void exl3_pair_expert_prefill_tc(const NativeExpertLayout& L, const void* blob, const void* x, bool x_is_f16,
+                                 const int32_t* tok, int nc, float swiglu_limit, void* scratch, float* out,
+                                 float* acc, const float* w, const int32_t* pair, void* stream);
+
 }  // namespace basalt::kernels

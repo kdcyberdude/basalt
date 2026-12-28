@@ -13,6 +13,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
@@ -22,8 +23,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -36,6 +39,28 @@ using basalt::core::OnDevice;
 
 constexpr int kFusedRows = prefillp::kStqPeerFusedRows;
 constexpr uint64_t kSlackBytes = prefillp::kStqPeerSlackBytes;
+
+bool stq_peer_prefill_tc_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_STQ_PREFILL_TC");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Empirically calibrated crossover where 64x32 fused PAIR1 TC beats 2-stream overlapped dq_st_ || cuBLAS:
+// RTX 5090 (sm_120): <= 320 rows (1.10x-2.38x faster; above 384 cuBLAS wins);
+// RTX 4090 (sm_89):  <= 768 rows (1.03x-3.52x faster; above 768 cuBLAS wins).
+int64_t stq_peer_tc_row_cutoff(int dev) {
+    static std::atomic<int> cc_major[16]{};
+    if (dev < 0 || dev >= 16) return 448;
+    int m = cc_major[dev].load(std::memory_order_relaxed);
+    if (m == 0) {
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || m <= 0) m = 8;
+        cc_major[dev].store(m, std::memory_order_relaxed);
+    }
+    return (m >= 12) ? 448 : 768;
+}
 
 // The fused plan the grouped kernel reads: one group of rows over one blob, its entries writing contiguously.
 struct alignas(32) FusedPlan {
@@ -439,14 +464,54 @@ struct StqPeerPrefill::Impl {
         return true;
     }
 
-    // One expert with more than kFusedRows rows: FP16 dequant on dq_st_, clamped-SwiGLU GEMMs on comp_st_ in row
-    // chunks, each chunk's rows accumulated into d_acc_ (reduced) or copied back on out_st_ right behind its products.
+    // One expert with more than kFusedRows rows: for PAIR1 experts, run fused in-register STQ->FP16 TC GEMM directly
+    // from the compressed blob (eliminating the 70.8 MiB FP16 HBM dequant round-trip, reusing dq_gu_[0] as zero-extra-
+    // VRAM scratch); fall back to FP16 dequant on dq_st_ + cuBLAS GEMMs for non-PAIR1 EXL3 experts.
     bool queue_large(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
         const int n = d.n_embd, ff = d.n_ff;
         const float one = 1.0f, zero = 0.0f;
         const void* blob_dev = nullptr;
         int blob_slot = -1;
         if (!stage_blob(e, blob_dev, blob_slot)) return false;
+
+        const size_t dq_gu_bytes = 2 * (size_t) ff * (size_t) n * sizeof(uint16_t);
+        const bool pair_tc = stq_peer_prefill_tc_enabled() &&
+                             e.n <= stq_peer_tc_row_cutoff(peer_device) &&
+                             basalt::kernels::cpu::stq_pair_supported(e.L.gu_type) &&
+                             basalt::kernels::cpu::stq_pair_supported(e.L.d_type) &&
+                             (((uintptr_t) blob_dev & 15u) == 0);
+        const int64_t tc_cap = pair_tc ? basalt::kernels::exl3_pair_prefill_tc_max_rows(dq_gu_bytes, n, ff) : 0;
+        if (tc_cap > 0) {
+            if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(comp_st_, blob_ready_ev_[blob_slot], 0), "comp wait blob"))
+                return false;
+            const int64_t step = job.reduce_out ? tc_cap : std::min<int64_t>(chunk_rows_, tc_cap);
+            for (int64_t r0 = 0; r0 < e.n; r0 += step) {
+                const int nc = (int) std::min<int64_t>(step, e.n - r0);
+                const int ob = job.reduce_out ? 0 : (int) (out_seq_++ & 1);
+                if (!job.reduce_out && !ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free"))
+                    return false;
+                basalt::kernels::exl3_pair_expert_prefill_tc(
+                    e.L, blob_dev, (const void*) d_x_, job.use_f16_x, d_tok_ + tok_off + r0, nc, job.clamp_limit,
+                    (void*) dq_gu_[0], job.reduce_out ? nullptr : d_out_[ob],
+                    job.reduce_out ? d_acc_ : nullptr, job.reduce_out ? d_w_ : nullptr,
+                    job.reduce_out ? (d_pair_ + tok_off + r0) : nullptr, comp_st_);
+                if (!job.reduce_out) {
+                    if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
+                    if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
+                    if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) (e.out_off + r0) * (size_t) n, main_device,
+                                                d_out_[ob], peer_device, (size_t) nc * (size_t) n * sizeof(float),
+                                                out_st_),
+                            "copy rows to main"))
+                        return false;
+                    if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
+                }
+            }
+            if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], comp_st_), "record blob_free"))
+                return false;
+            if (!ck(cudaEventRecord(dq_free_ev_[0], comp_st_), "record dq_free")) return false;
+            return true;
+        }
+
         const int dq = (int) (dq_seq_++ & 1);
         if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
@@ -554,7 +619,8 @@ struct StqPeerPrefill::Impl {
             if (use_fused && fused_idx == 0 && fused_used_[job.tok_slot]) {
                 if (!ck(cudaEventSynchronize(plan_safe_ev_[job.tok_slot]), "wait plan_safe")) return;
             }
-            const bool ok = use_fused ? queue_fused(e, job, tok_off, fused_idx++) : queue_large(e, job, tok_off);
+            const bool ok = use_fused ? queue_fused(e, job, tok_off, fused_idx++)
+                                      : queue_large(e, job, tok_off);
             if (!ok) return;
             tok_off += e.n;
         }

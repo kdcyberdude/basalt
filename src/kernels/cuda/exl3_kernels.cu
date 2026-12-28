@@ -27,6 +27,7 @@
 #include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
+#include "exl3_prefill_tc.cuh"
 
 namespace basalt::kernels {
 
@@ -358,6 +359,100 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+size_t exl3_pair_prefill_tc_scratch_bytes(int64_t nc, int64_t n_embd, int64_t n_ff) noexcept {
+    if (nc <= 0 || n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0) return 0;
+    const size_t c = (size_t) nc;
+    const size_t b_xg = al256(c * (size_t) n_embd * sizeof(uint16_t));
+    const size_t b_invg = al256(c * (size_t) (n_embd / kHad) * sizeof(float));
+    const size_t b_xh = al256(c * (size_t) n_ff * sizeof(uint16_t));
+    const size_t b_invh = al256(c * (size_t) (n_ff / kHad) * sizeof(float));
+    const size_t buf1 = std::max(2 * (b_xg + b_invg), b_xh + b_invh);
+    const size_t b_yg = al256(c * (size_t) n_ff * sizeof(float));
+    const size_t b_yd = al256(c * (size_t) n_embd * sizeof(float));
+    const size_t buf2 = std::max(2 * b_yg, b_yd);
+    return buf1 + buf2;
+}
+
+int64_t exl3_pair_prefill_tc_max_rows(size_t scratch_bytes, int64_t n_embd, int64_t n_ff) noexcept {
+    if (scratch_bytes == 0 || n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0) return 0;
+    const size_t per_row_est =
+        std::max<size_t>(2 * ((size_t) n_embd * sizeof(uint16_t) + (size_t) (n_embd / kHad) * sizeof(float)),
+                         (size_t) n_ff * sizeof(uint16_t) + (size_t) (n_ff / kHad) * sizeof(float)) +
+        std::max<size_t>(2 * (size_t) n_ff * sizeof(float), (size_t) n_embd * sizeof(float));
+    if (per_row_est == 0) return 0;
+    int64_t r = std::min<int64_t>(65535, (int64_t) (scratch_bytes / per_row_est));
+    while (r > 0 && exl3_pair_prefill_tc_scratch_bytes(r, n_embd, n_ff) > scratch_bytes) --r;
+    return r;
+}
+
+void exl3_pair_expert_prefill_tc(const NativeExpertLayout& L, const void* blob, const void* x, bool x_is_f16,
+                                 const int32_t* tok, int nc, float swiglu_limit, void* scratch, float* out,
+                                 float* acc, const float* w, const int32_t* pair, void* stream) {
+    if (nc <= 0) return;
+    if (!cpu::stq_pair_supported(L.gu_type) || !cpu::stq_pair_supported(L.d_type) ||
+        !exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || nc > 65535) {
+        basalt::log::error("basalt", "exl3_pair_expert_prefill_tc: unsupported types %d/%d at %lldx%lld nc=%d",
+                           L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff, nc);
+        std::exit(1);
+    }
+    ensure_prefill_tc_carveout();
+    cudaStream_t st = (cudaStream_t) stream;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const Exl3ExpertDesc desc = exl3_expert_desc_pair1(L.gu_type, L.d_type, ne, nf);
+    const uint8_t* const bp = (const uint8_t*) blob;
+    const __half* const vec = (const __half*) (bp + desc.vec_off);
+    const __half* const suh_g = vec;
+    const __half* const svh_g = vec + ne;
+    const __half* const suh_u = vec + ne + nf;
+    const __half* const svh_u = vec + 2 * ne + nf;
+    const __half* const suh_d = vec + 2 * (ne + nf);
+    const __half* const svh_d = vec + 2 * (ne + nf) + nf;
+
+    const size_t c = (size_t) nc;
+    const size_t b_xg = al256(c * (size_t) ne * sizeof(uint16_t));
+    const size_t b_invg = al256(c * (size_t) (ne / kHad) * sizeof(float));
+    const size_t b_xh = al256(c * (size_t) nf * sizeof(uint16_t));
+    const size_t b_invh = al256(c * (size_t) (nf / kHad) * sizeof(float));
+    const size_t buf1 = std::max(2 * (b_xg + b_invg), b_xh + b_invh);
+    const size_t b_yg = al256(c * (size_t) nf * sizeof(float));
+
+    uint8_t* const p1 = (uint8_t*) scratch;
+    uint8_t* const p2 = p1 + buf1;
+    __half* const xg = (__half*) p1;
+    __half* const xu = (__half*) (p1 + b_xg);
+    float* const inv_g = (float*) (p1 + 2 * b_xg);
+    float* const inv_u = (float*) (p1 + 2 * b_xg + b_invg);
+    float* const yg = (float*) p2;
+    float* const yu = (float*) (p2 + b_yg);
+    __half* const xh = (__half*) p1;
+    float* const inv_h = (float*) (p1 + b_xh);
+    float* const yd = (float*) p2;
+
+    if (x_is_f16) {
+        k_prefill_tc_in_gu<__half><<<dim3((unsigned) (ne / kHad), (unsigned) nc), kHad, 0, st>>>(
+            (const __half*) x, tok, suh_g, suh_u, nc, ne, xg, inv_g, xu, inv_u);
+    } else {
+        k_prefill_tc_in_gu<float><<<dim3((unsigned) (ne / kHad), (unsigned) nc), kHad, 0, st>>>(
+            (const float*) x, tok, suh_g, suh_u, nc, ne, xg, inv_g, xu, inv_u);
+    }
+    launch_pair_gemm_tc_64x32(bp, desc.up_off, (int) desc.gu_n, (int) desc.gu_window,
+                              desc.gu_mult, desc.gu_mask0, desc.gu_mask1,
+                              xg, inv_g, xu, inv_u, yg, yu, 2, nc, ne, nf, st);
+    k_prefill_tc_mid_swiglu<<<dim3((unsigned) (nf / kHad), (unsigned) nc), kHad, 0, st>>>(
+        yg, yu, svh_g, svh_u, suh_d, nc, nf, swiglu_limit, xh, inv_h);
+    launch_pair_gemm_tc_64x32(bp + desc.down_off, 0, (int) desc.d_n, (int) desc.d_window,
+                              desc.d_mult, desc.d_mask0, desc.d_mask1,
+                              xh, inv_h, nullptr, nullptr, yd, nullptr, 1, nc, nf, ne, st);
+    if (acc && w && pair) {
+        k_prefill_tc_out_dn_accum<<<dim3((unsigned) (ne / kHad), (unsigned) nc), kHad, 0, st>>>(
+            yd, svh_d, tok, w, pair, nc, ne, acc);
+    } else {
+        k_prefill_tc_out_dn<<<dim3((unsigned) (ne / kHad), (unsigned) nc), kHad, 0, st>>>(
+            yd, svh_d, nc, ne, out);
+    }
+    check("exl3_pair_expert_prefill_tc");
 }
 
 }  // namespace basalt::kernels
