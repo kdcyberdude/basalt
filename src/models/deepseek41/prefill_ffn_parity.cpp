@@ -292,6 +292,13 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     Dev<float> gu2((size_t) max_large * 2 * FF);
     void* fused_scr2 = nullptr;
     check(cudaMalloc(&fused_scr2, kg::exl3_expert_scratch_bytes(24, H, FF)), "peer test fused scratch");
+    const bool tc_on = [] {
+        const char* v = std::getenv("BASALT_STQ_PREFILL_TC");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    Dev<uint16_t> dx2_f16((size_t) T2 * H);
+    cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
+    Dev<float> ref_out_f16((size_t) total_rows * H);
     const float one = 1.0f, zero = 0.0f;
     for (int i = 0; i < 6; ++i) {
         const PE& pe = pes[(size_t) i];
@@ -315,7 +322,41 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             kg::exl3_expert_grouped(pe.L, &dplan.p->ptr, dplan.p->start, &dplan.p->ng, dident.p,
                                     dtok_all.p + pe.row_off, 1, rows, dx2.p, fused_scr2,
                                     ref_out.p + (size_t) pe.row_off * H, st2, 1, kLimit2);
+            if (tc_on) {
+                kg::exl3_pair_expert_prefill_tc(pe.L, blob0, dx2_f16.p, true, dtok_all.p + pe.row_off, rows, kLimit2,
+                                                dq_gu2.p, ref_out_f16.p + (size_t) pe.row_off * H, nullptr, nullptr,
+                                                nullptr, st2);
+            }
             check(cudaStreamSynchronize(st2), "reference fused sync");
+        } else if (tc_on && kc::stq_pair_supported(pe.L.gu_type) && kc::stq_pair_supported(pe.L.d_type)) {
+            // Verify fused PAIR1 TC matches dequant+cuBLAS to FP16 tolerance (<= 0.5% rel RMS) and record exact
+            // single-card fused TC reference for both FP32-x and FP16-x peer parity checks.
+            kg::exl3_dequant_gu_f16(pe.L, blob0, dq_gu2.p, st2);
+            kg::exl3_dequant_down_f16(pe.L, blob0, dq_dn2.p, st2);
+            gather_f32_to_f16(dx2.p, dtok_all.p + pe.row_off, xq1_2.p, rows, H, st2);
+            v.expect(cublasGemmEx(blas2, CUBLAS_OP_T, CUBLAS_OP_N, 2 * FF, rows, H, &one, dq_gu2.p, CUDA_R_16F, H,
+                                  xq1_2.p, CUDA_R_16F, H, &zero, gu2.p, CUDA_R_32F, 2 * FF, CUBLAS_COMPUTE_32F,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+                     "reference gate/up GEMM");
+            swiglu_interleaved_clamped_f16(gu2.p, xq2_2.p, rows, FF, kLimit2, st2);
+            Dev<float> dq_ref((size_t) rows * H);
+            v.expect(cublasGemmEx(blas2, CUBLAS_OP_T, CUBLAS_OP_N, H, rows, FF, &one, dq_dn2.p, CUDA_R_16F, FF,
+                                  xq2_2.p, CUDA_R_16F, FF, &zero, dq_ref.p, CUDA_R_32F, H, CUBLAS_COMPUTE_32F,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+                     "reference down GEMM");
+            kg::exl3_pair_expert_prefill_tc(pe.L, blob0, dx2.p, false, dtok_all.p + pe.row_off, rows, kLimit2,
+                                            dq_gu2.p, ref_out.p + (size_t) pe.row_off * H, nullptr, nullptr, nullptr,
+                                            st2);
+            kg::exl3_pair_expert_prefill_tc(pe.L, blob0, dx2_f16.p, true, dtok_all.p + pe.row_off, rows, kLimit2,
+                                            dq_gu2.p, ref_out_f16.p + (size_t) pe.row_off * H, nullptr, nullptr,
+                                            nullptr, st2);
+            check(cudaStreamSynchronize(st2), "reference fused tc sync");
+            const std::vector<float> dq_h = dq_ref.down();
+            std::vector<float> tc_h((size_t) rows * H);
+            check(cudaMemcpy(tc_h.data(), ref_out.p + (size_t) pe.row_off * H, tc_h.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost), "download tc ref");
+            const dstest::Err e_tc = dstest::compare(tc_h, dq_h);
+            v.expect(e_tc.rms_rel < 5e-3, "fused PAIR1 TC matches dequant+cuBLAS within FP16 tolerance");
         } else {
             kg::exl3_dequant_gu_f16(pe.L, blob0, dq_gu2.p, st2);
             kg::exl3_dequant_down_f16(pe.L, blob0, dq_dn2.p, st2);
@@ -329,6 +370,8 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                                   xq2_2.p, CUDA_R_16F, FF, &zero, ref_out.p + (size_t) pe.row_off * H, CUDA_R_32F, H,
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
                      "reference down GEMM");
+            check(cudaMemcpyAsync(ref_out_f16.p + (size_t) pe.row_off * H, ref_out.p + (size_t) pe.row_off * H,
+                                  (size_t) rows * H * sizeof(float), cudaMemcpyDeviceToDevice, st2), "copy ref f16");
             check(cudaStreamSynchronize(st2), "reference large sync");
         }
         check(cudaFree(blob0), "reference blob free");
@@ -360,8 +403,6 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         xe.out_off = pe.row_off;
         pex_meta.push_back(xe);
     }
-    Dev<uint16_t> dx2_f16((size_t) T2 * H);
-    cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
     std::string perr;
     const bool opened = sp.open(dims, perr);
     if (!opened) std::printf("StqPeerPrefill open failed: %s\n", perr.c_str());
@@ -410,7 +451,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             } else {
                 check(cudaStreamSynchronize(st2), "peer large x_f16 sync");
                 const std::vector<float> got_l = peer_large.down();
-                const std::vector<float> ref_l = ref_out.down();
+                const std::vector<float> ref_l = ref_out_f16.down();
                 double max_abs = 0.0;
                 for (const auto& xe : large_only) {
                     for (int64_t r = 0; r < xe.n; ++r) {
@@ -555,7 +596,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     v.expect(false, "fp16_x_only run");
                 } else {
                     check(cudaStreamSynchronize(st2), "peer fp16_x_only sync");
-                    const std::vector<float> got_f = f16_out.down(), ref_f = ref_out.down();
+                    const std::vector<float> got_f = f16_out.down(), ref_f = ref_out_f16.down();
                     double large_max = 0.0;
                     for (const auto& xe : pex_meta)
                         if (xe.n > 24)
