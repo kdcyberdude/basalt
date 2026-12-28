@@ -207,8 +207,8 @@ bool PrefillFfnImpl::init(std::string& err) {
     // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
     // untouched; a card whose buffers do not fit falls back to the main card staging its experts.
     if (has_stq_ && tier_ && tier_->peer()) {
-        auto& cached = m_.shared_stq_peers();
-        int& cached_cap = m_.shared_stq_peers_cap();
+        auto& cached = m_.shared_stq_peers(card_);
+        int& cached_cap = m_.shared_stq_peers_cap(card_);
         const size_t n_peers = tier_->peers().size();
         bool can_reuse = (cached.size() == n_peers && cached_cap >= cap_);
         if (can_reuse) {

@@ -482,7 +482,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // spinning on the peer stream so the host queues the next layer's head graph while all cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer streams before reusing staging or slots.
     const bool defer_peer_finish =
-        p2p_join && shared_out != nullptr && il + 1 < g_.n_layers &&
+        p2p_join && shared_out != nullptr && tl + 1 < m_.tier_layers(card_) &&
         (split_peers || tier_->peer_for(tl + 1) == single_peer);
     if (!defer_peer_finish) {
         if (split_peers) {
@@ -1473,7 +1473,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // spinning on the peer stream so the host queues the next layer's head graph while all cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer streams before reusing staging or slots.
     const bool defer_peer_finish =
-        p2p_join && shared_out != nullptr && il + 1 < g_.n_layers &&
+        p2p_join && shared_out != nullptr && tl + 1 < m_.tier_layers(card_) &&
         (split_peers || tier_->peer_for(tl + 1) == single_peer);
     if (!defer_peer_finish) {
         if (split_peers) {

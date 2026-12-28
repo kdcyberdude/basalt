@@ -128,10 +128,12 @@ void DsModel::clear_shared_prefill() const {
 
 DsModel::~DsModel() {
     clear_shared_prefill();
-    for (auto& p : shared_stq_peers_)
-        if (p) p->close();
-    shared_stq_peers_.clear();
-    shared_stq_peers_cap_ = 0;
+    for (int c = 0; c < 2; ++c) {
+        for (auto& p : shared_stq_peers_[(size_t) c])
+            if (p) p->close();
+        shared_stq_peers_[(size_t) c].clear();
+        shared_stq_peers_cap_[(size_t) c] = 0;
+    }
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -273,10 +275,18 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (cards() == 1) {
         s.gpus = gpus_;
         s.peer_split = (gpus_.mode == program::GpuMode::Peer && gpus_.cards.size() >= 3);
-    } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
-        s.gpus.mode = program::GpuMode::One;
-        s.gpus.cards.push_back({});
-        s.gpus.cards.back().device = card_device(card);
+    } else {
+        const auto& sp = stage_peers_[(size_t) card];
+        s.gpus.mode = sp.empty() ? program::GpuMode::One : program::GpuMode::Peer;
+        s.gpus.cards.clear();
+        if ((size_t) card < gpus_.cards.size()) {
+            s.gpus.cards.push_back(gpus_.cards[(size_t) card]);
+        } else {
+            s.gpus.cards.push_back({});
+            s.gpus.cards.back().device = card_device(card);
+        }
+        for (const auto& pc : sp) s.gpus.cards.push_back(pc);
+        s.peer_split = (s.gpus.mode == program::GpuMode::Peer && s.gpus.cards.size() >= 3);
     }
     s.diag_tier_ram = diag_tier_ram_;
     s.diag_tier_vram = diag_tier_vram_;
@@ -568,8 +578,11 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
             split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
-            if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
-                req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
+            const bool prefer_card0_pipe = (gpus_.cards.size() > 2 && req_->drafter_device < 0 &&
+                                            c.cards.size() == 2 && c.cards[0].device != c.cards[1].device);
+            if ((req_->drafter_device >= 0 && c.cards.size() == 2 &&
+                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) ||
+                prefer_card0_pipe) {
                 card0_side += split_dsp_card0_;
             } else if (req_->drafter_device < 0 ||
                        (c.cards.size() == 2 && req_->drafter_device == c.cards[1].device)) {
@@ -672,8 +685,10 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     // in place, and card 0 can take it with a copy when that leaves the larger expert slots per layer on the bottleneck
     // card. `count` gives the mandatory non-expert bytes for both snapped and unsnapped cuts consistently.
     count(cut_l, need);
-    const bool forced_card0 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
-                              req_->drafter_device == devices[0] && req_->drafter_device != devices[1];
+    const bool prefer_card0_pipe = !same_dev && gpus_.cards.size() > 2 && (!req_ || req_->drafter_device < 0);
+    const bool forced_card0 = (req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+                               req_->drafter_device == devices[0] && req_->drafter_device != devices[1]) ||
+                              prefer_card0_pipe;
     const bool forced_card1 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
                               req_->drafter_device == devices[1];
     const bool forced_other = req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
@@ -727,11 +742,28 @@ std::string DsModel::split_part(size_t card) const {
 std::string DsModel::gpu_report(int card) const {
     if (card < 0) return {};
     if (cut_ > 0) {
-        if (card > 1) return {};
-        const int lo = card == 0 ? 0 : cut_;
-        const int hi = card == 0 ? cut_ - 1 : pack_.geo.n_layers - 1;
-        const std::string part = split_part((size_t) card);
-        return "layers " + std::to_string(lo) + "-" + std::to_string(hi) + (part.empty() ? "" : ", " + part);
+        if (card <= 1) {
+            const int lo = card == 0 ? 0 : cut_;
+            const int hi = card == 0 ? cut_ - 1 : pack_.geo.n_layers - 1;
+            const std::string part = split_part((size_t) card);
+            std::string s = "layers " + std::to_string(lo) + "-" + std::to_string(hi) + (part.empty() ? "" : ", " + part);
+            if (!stage_peers_[(size_t) card].empty()) {
+                s += " + " + std::to_string(stage_peers_[(size_t) card].size()) + " peer(s)";
+            }
+            return s;
+        }
+        if ((size_t) card < gpus_.cards.size()) {
+            const int dev = gpus_.cards[(size_t) card].device;
+            for (int st = 0; st < 2; ++st) {
+                for (size_t pi = 0; pi < stage_peers_[(size_t) st].size(); ++pi) {
+                    if (stage_peers_[(size_t) st][pi].device != dev) continue;
+                    const auto& t = shared_tier_[(size_t) st].tier;
+                    const std::string rep = t ? t->peer_report(pi + 1) : std::string();
+                    return "stage " + std::to_string(st) + " peer" + (rep.empty() ? "" : ": " + rep);
+                }
+            }
+        }
+        return {};
     }
     auto* p = peer();
     return p ? p->peer_report((size_t) card) : std::string();
@@ -828,11 +860,134 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
-    // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
+    stage_peers_[0].clear();
+    stage_peers_[1].clear();
+    // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card.
+    // With >2 cards, cards[0..1] are the two stage main cards and cards[2..] are partitioned as disjoint peer sets.
     req_ = &req;
-    const bool split_ok = split_open(req.gpus, err);
+    model::GpuCards split_cards = req.gpus;
+    if (split_cards.mode == program::GpuMode::Split && split_cards.cards.size() > 2) {
+        split_cards.cards.resize(2);
+        split_cards.given.clear();
+    }
+    const bool split_ok = split_open(split_cards, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+    if (cut_ > 0 && req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 2) {
+        std::vector<model::GpuCards::Card> extras(req.gpus.cards.begin() + 2, req.gpus.cards.end());
+        const char* env_s0 = std::getenv("BASALT_SPLIT_STAGE0_PEERS");
+        bool used_env = false;
+        if (env_s0 && *env_s0) {
+            std::unordered_set<int> want0;
+            const char* p = env_s0;
+            while (*p) {
+                while (*p == ' ' || *p == ',') ++p;
+                if (!*p) break;
+                char* endp = nullptr;
+                const long v = std::strtol(p, &endp, 10);
+                if (endp == p) break;
+                want0.insert((int) v);
+                p = endp;
+            }
+            for (const auto& pc : extras) {
+                if (want0.count(pc.device)) stage_peers_[0].push_back(pc);
+                else stage_peers_[1].push_back(pc);
+            }
+            used_env = true;
+        }
+        if (!used_env) {
+            uint64_t stage_need[2] = {0, 0};
+            for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l)
+                stage_need[card_of(l)] += pack_.experts[(size_t) l].total_bytes(g.n_expert);
+            uint64_t main_free[2] = {0, 0};
+            for (int s = 0; s < 2; ++s) {
+                const uint64_t r = (size_t) s < split_room_.size() ? split_room_[(size_t) s] : 0;
+                const uint64_t nd = (size_t) s < split_need_.size() ? split_need_[(size_t) s] : 0;
+                main_free[s] = r > nd ? r - nd : 0;
+            }
+            const size_t m = extras.size();
+            std::vector<uint64_t> pfree(m, 0);
+            std::vector<double> pbw(m, 0.0);
+            for (size_t i = 0; i < m; ++i) {
+                core::OnDevice here(extras[i].device);
+                size_t fb = 0, tb = 0;
+                if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) pfree[i] = fb;
+                pbw[i] = extras[i].info.mem_gbps > 0.0 ? extras[i].info.mem_gbps : 900.0;
+            }
+            auto p2p_phb = [](int a, int b) -> int {
+                if (a == b) return 0;
+                int rank = 100;
+                if (cudaDeviceGetP2PAttribute(&rank, cudaDevP2PAttrPerformanceRank, a, b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return 0;
+                }
+                return rank == 0 ? 1 : 0;
+            };
+            const double main_bw[2] = {
+                req.gpus.cards[0].info.mem_gbps > 0.0 ? req.gpus.cards[0].info.mem_gbps : 1500.0,
+                req.gpus.cards[1].info.mem_gbps > 0.0 ? req.gpus.cards[1].info.mem_gbps : 1500.0,
+            };
+            if (m <= 12) {
+                uint32_t best_mask = 0;
+                bool have_best = false;
+                uint64_t best_usable = 0;
+                double best_min_cov = -1.0;
+                double best_bw_diff = 1e30;
+                int best_phb = -1;
+                const uint32_t lo_mask = m >= 2 ? 1u : 0u;
+                const uint32_t hi_mask = m >= 2 ? ((1u << m) - 2u) : ((1u << m) - 1u);
+                for (uint32_t mask = lo_mask; mask <= hi_mask; ++mask) {
+                    uint64_t v[2] = {main_free[0], main_free[1]};
+                    double bw[2] = {main_bw[0], main_bw[1]};
+                    int phb = 0;
+                    for (size_t i = 0; i < m; ++i) {
+                        const int s = (mask & (1u << i)) ? 0 : 1;
+                        v[s] += pfree[i];
+                        bw[s] += pbw[i];
+                        phb += p2p_phb(req.gpus.cards[(size_t) s].device, extras[i].device);
+                        for (size_t j = i + 1; j < m; ++j) {
+                            const int sj = (mask & (1u << j)) ? 0 : 1;
+                            if (s == sj) phb += p2p_phb(extras[i].device, extras[j].device);
+                        }
+                    }
+                    const uint64_t usable = std::min(v[0], stage_need[0]) + std::min(v[1], stage_need[1]);
+                    const double cov0 = stage_need[0] > 0 ? std::min(1.0, (double) v[0] / (double) stage_need[0]) : 1.0;
+                    const double cov1 = stage_need[1] > 0 ? std::min(1.0, (double) v[1] / (double) stage_need[1]) : 1.0;
+                    const double min_cov = std::min(cov0, cov1);
+                    const double bw_diff = std::abs(bw[0] - bw[1]);
+                    const bool better = !have_best ||
+                        (usable > best_usable + (256ull << 20)) ||
+                        (usable + (256ull << 20) >= best_usable && min_cov > best_min_cov + 0.005) ||
+                        (usable + (256ull << 20) >= best_usable && std::abs(min_cov - best_min_cov) <= 0.005 &&
+                         (phb > best_phb || (phb == best_phb && bw_diff + 1.0 < best_bw_diff)));
+                    if (better) {
+                        have_best = true;
+                        best_mask = mask;
+                        best_usable = usable;
+                        best_min_cov = min_cov;
+                        best_bw_diff = bw_diff;
+                        best_phb = phb;
+                    }
+                }
+                for (size_t i = 0; i < m; ++i)
+                    stage_peers_[(best_mask & (1u << i)) ? 0 : 1].push_back(extras[i]);
+            } else {
+                uint64_t v[2] = {main_free[0], main_free[1]};
+                for (size_t i = 0; i < m; ++i) {
+                    const int s = (v[0] * std::max<uint64_t>(1, stage_need[1]) <= v[1] * std::max<uint64_t>(1, stage_need[0])) ? 0 : 1;
+                    stage_peers_[s].push_back(extras[i]);
+                    v[s] += pfree[i];
+                }
+            }
+        }
+        auto fmt_devs = [](const std::vector<model::GpuCards::Card>& v) {
+            std::string s;
+            for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i].device);
+            return s.empty() ? std::string("none") : s;
+        };
+        basalt::log::info("basalt deepseek41", "layer split peers: stage 0 (CUDA%d) <- peers [%s]; stage 1 (CUDA%d) <- peers [%s]",
+                          device_, fmt_devs(stage_peers_[0]).c_str(), second_, fmt_devs(stage_peers_[1]).c_str());
+    }
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));

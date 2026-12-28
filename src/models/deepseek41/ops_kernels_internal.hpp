@@ -136,6 +136,7 @@ struct CardScratch {
     float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
     bool experts = false;
+    bool peers_p2p_init = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false, has_v8_dev = false;
     void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
     kernels::Exl3ExpertDesc* d_v8_descs = nullptr;

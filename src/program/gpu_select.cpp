@@ -363,7 +363,8 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         c.shares = std::move(shares.fractions);
     }
     // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
-    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split and tensor this capability only
+    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split stage-1 main card (idx == 1)
+    // and tensor require this capability, while split extra peer cards (idx >= 2) take peer-supported architectures
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
@@ -371,9 +372,10 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
                                                                                            : std::string();
-        if (mode == GpuMode::Peer) {
+        const bool is_peer_card = (mode == GpuMode::Peer) || (mode == GpuMode::Split && idx >= 2);
+        if (is_peer_card) {
             if (!gpu_peer_supported(g))
-                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
+                return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) +
                               (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
                                              : "; peer runs on " + core::cuda_cc_name() + " cards"));
         } else if (!gpu_main_supported(g)) {
@@ -405,11 +407,12 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
                "; gpu names " + std::to_string(c.cards.size());
     // an older peer (sm_89 in a -DPEER_ADA=ON build, sm_86 / sm_80 in a -DPEER_AMPERE=ON one) runs only the peer kernels
     // those builds compile for it
-    for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
+    const size_t peer_lo = c.mode == GpuMode::Peer ? 1 : c.mode == GpuMode::Split ? 2 : c.cards.size();
+    for (size_t i = peer_lo; !m.peer_ada && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
         if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
             !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
-            return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
+            return "gpu-mode " + std::string(name) + ": " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
     }
     return {};
 }

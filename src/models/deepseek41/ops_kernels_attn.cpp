@@ -416,10 +416,38 @@ bool KernelOps::ensure_tier(std::string& err) {
     const int rows = m_.batch_rows();
     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
     DsModel::SharedTier& shared = m_.shared_tier(card_);
-    if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
-        tier_ = shared.tier;
+    auto init_peer_p2p = [&](core::ExpertTier& t) {
+        if (sc_->peers_p2p_init) {
+            ex_peer_acc_ = sc_->ex_peer_acc;
+            ex_peer_acc_rows_ = sc_->ex_peer_acc_rows;
+            return;
+        }
+        sc_->peers_p2p_init = true;
+        const size_t n_peers = t.peers().size();
+        if (!sc_->ex_peer_acc && n_peers > 0 && n_peers <= 8 && rows > 0 && rows <= 320 && sc_->has_exl3) {
+            const size_t acc_bytes = n_peers * (size_t) rows * (size_t) g_.n_embd * sizeof(float);
+            if (sc_->alloc((void**) &sc_->ex_peer_acc, acc_bytes)) {
+                sc_->ex_peer_acc_rows = rows;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         ex_peer_acc_ = sc_->ex_peer_acc;
         ex_peer_acc_rows_ = sc_->ex_peer_acc_rows;
+        for (size_t c = 0; c < n_peers; ++c) {
+            const auto& peer = t.peers()[c];
+            float* peer_acc = (ex_peer_acc_ != nullptr && ex_peer_acc_rows_ > 0)
+                ? ex_peer_acc_ + c * (size_t) ex_peer_acc_rows_ * (size_t) g_.n_embd
+                : nullptr;
+            if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_ + c, peer_acc, ex_peer_acc_rows_)) {
+                basalt::log::info("basalt deepseek41", "peer GPU %d -> GPU %d: direct P2P expert output scatter%s enabled",
+                                  peer->device(), dev_, peer_acc ? " + weighted partial reduction" : "");
+            }
+        }
+    };
+    if (shared.tier) {   // another session (or open_split) opened this card's tier: ensure P2P output scatter is armed once
+        tier_ = shared.tier;
+        init_peer_p2p(*tier_);
         return true;
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
@@ -432,27 +460,7 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
-    const size_t n_peers = t->peers().size();
-    if (!sc_->ex_peer_acc && n_peers > 0 && n_peers <= 8 && rows > 0 && rows <= 320 && sc_->has_exl3) {
-        const size_t acc_bytes = n_peers * (size_t) rows * (size_t) g_.n_embd * sizeof(float);
-        if (sc_->alloc((void**) &sc_->ex_peer_acc, acc_bytes)) {
-            sc_->ex_peer_acc_rows = rows;
-        } else {
-            (void) cudaGetLastError();
-        }
-    }
-    ex_peer_acc_ = sc_->ex_peer_acc;
-    ex_peer_acc_rows_ = sc_->ex_peer_acc_rows;
-    for (size_t c = 0; c < n_peers; ++c) {
-        const auto& peer = t->peers()[c];
-        float* peer_acc = (ex_peer_acc_ != nullptr && ex_peer_acc_rows_ > 0)
-            ? ex_peer_acc_ + c * (size_t) ex_peer_acc_rows_ * (size_t) g_.n_embd
-            : nullptr;
-        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_ + c, peer_acc, ex_peer_acc_rows_)) {
-            basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter%s enabled",
-                              peer->device(), peer_acc ? " + weighted partial reduction" : "");
-        }
-    }
+    init_peer_p2p(*t);
     tier_ = t;
     shared.tier = std::move(t);
     return true;

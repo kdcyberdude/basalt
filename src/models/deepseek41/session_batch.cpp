@@ -55,10 +55,6 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& e
         err = se.empty() ? "deepseek41: stage 1 token staging failed" : se;
         return false;
     }
-    if (cudaStreamSynchronize(stream_on(head_)) != cudaSuccess) {
-        err = "the stage-1 staged rows did not land";
-        return false;
-    }
     return true;
 }
 
@@ -348,7 +344,8 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         std::string se;
         for (int c = 0; c < c_end; ++c) {
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
-            if (split_ && core::window_sync::host_sync(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
+            if (split_ && !card0_only && core::window_sync::host_sync(stream_on(c)) != cudaSuccess)
+                return fail("the staged rows did not land");
         }
     }
     fused_ = true;
