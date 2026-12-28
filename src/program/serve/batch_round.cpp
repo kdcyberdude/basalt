@@ -492,9 +492,10 @@ bool Runtime::batch_round() {
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
             const bool measured = slot_session(avail[0]).measured_rounds() && !o.reproducible;
-            // At total_act >= cap (each microbatch >= cap/2 slots, e.g. c=64..128), drafting either overflows cap
-            // (draining SplitPipe!) or spends 13-26ms in draft_batch for <=1 draft/slot. Lock strictly to Arm 1!
-            const bool pipe_allow_spec = total_act < cap;
+            // At total_act >= 32 (each microbatch >= 16 slots, e.g. c=32..128), Arm-0 drafting either overflows cap
+            // or drops GPU 0/1 duty cycle from ~90% to ~65% while spending ~2s probing Arm 0. Lock strictly to Arm 1,
+            // preserving full Arm-0 speculative decoding for c=1..31 (solo c=1 and agentic16).
+            const bool pipe_allow_spec = total_act < std::min(cap, 32);
             const bool spec_bandit = measured && !full && pipe_allow_spec;
             if (split_pipe_->pair_half == 0) {
                 if (!pipe_allow_spec) {
@@ -753,7 +754,7 @@ bool Runtime::batch_round() {
     const bool bandits = measured && !dcost_on;
     const bool any_heavy_act = std::any_of(act.begin(), act.end(), slot_heavy_reading);
     const bool pipe_prime_ok = n_act >= 2 && !any_heavy_act && all_act_pipe_ok();
-    const bool pipe_lock_arm1 = pipe_prime_ok && n_act >= batch_cap;
+    const bool pipe_lock_arm1 = pipe_prime_ok && n_act >= std::min(batch_cap, 32);
     const bool spec_bandit = measured && !any_reading && !slot_session(act[0]).full_draft_windows(n_act) && !pipe_lock_arm1;
     const bool spec = pipe_lock_arm1 ? false : (!spec_bandit || spolicy.draft(n_act));
     const bool dcost_round = dcost_on && spec;
