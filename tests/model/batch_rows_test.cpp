@@ -57,7 +57,16 @@ int main() {
     check(q::verify_window_rows(1, 5) == 5 && q::verify_window_rows(0, 5) == 5,
       "qwen4exp: one slot (and a solo verifier) keeps --spec, not a segment");
     namespace ds = basalt::models::deepseek41;
-    model_rows("deepseek41", [](int n) { return ds::window_rows(n); }, ds::kMaxT, ds::kMaxRows);
+    // deepseek41 preserves the 160-row VRAM budget through 64 slots, then scales smoothly as sessions + 64 up to kMaxRows (320)
+    // so wide concurrency (65..128 slots) fits alongside GPU 0's KV pool and sampler headroom.
+    model_rows("deepseek41 (<=64 slots)", [](int n) { return ds::window_rows(n); }, ds::kMaxT, 160);
+    bool ds_wide_ok = true;
+    for (int n = 65; n <= 300; ++n) {
+        const int r = ds::window_rows(n);
+        ds_wide_ok = ds_wide_ok && r >= ds::window_rows(n - 1) && r <= ds::kMaxRows;
+    }
+    check(ds_wide_ok && ds::window_rows(128) == 192 && ds::window_rows(256) == ds::kMaxRows,
+          "deepseek41 (wide slots): monotonic up to kMaxRows, 192 at 128 slots, capped at kMaxRows");
     namespace hy = basalt::models::hy4flash;
     model_rows("hy4flash", [](int n) { return hy::window_rows(n); }, hy::kMaxWindow, hy::kBatchRows);
     namespace g4 = basalt::models::gemma4;
