@@ -68,12 +68,34 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     return {};
                 }
                 err.clear();
-                short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens));
-                if (!make_prefill_fit(plan_tokens, err)) {
-                    err.clear();
-                    lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                // For short incremental agentic turns (plan_tokens <= kShortChunk), keep short_prompt_=true and lend
+                // only enough GPU 0 expert copies for the reusable 1024-token workspace ONCE across the whole burst
+                // (reclaimed cleanly in round_begin() right before steady decode begins).
+                if (short_prompt_ && plan_tokens <= prefillp::kShortChunk) {
+                    const uint64_t short_need =
+                        prefillp::workspace_bytes(m_.prompt_dims(), prefillp::kShortChunk) +
+                        prefillp::kShortMargin + (384ull << 20);
+                    lend_tiers(short_need);
+                    if (make_prefill_fit(plan_tokens, err)) {
+                        // Reusable shared_prefill is now live!
+                    } else {
+                        err.clear();
+                        short_prompt_ = false;
+                        lend_tiers(prefill_lend_bytes(plan_tokens));
+                        if (!make_prefill_fit(plan_tokens, err)) {
+                            err.clear();
+                            lend_tiers();
+                            if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                        }
+                    }
+                } else {
+                    short_prompt_ = false;
+                    lend_tiers(prefill_lend_bytes(plan_tokens));
+                    if (!make_prefill_fit(plan_tokens, err)) {
+                        err.clear();
+                        lend_tiers();
+                        if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    }
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
@@ -522,6 +544,32 @@ void Session::release_short_prompt() {
     m_.clear_shared_prefill();
 }
 
+model::Result Session::round_begin(int) {
+    // Reclaim any GPU 0 expert tier slots borrowed to hold the reusable short-prompt workspace across a burst of
+    // incremental turns, once the burst ends and steady decode begins.
+    if (!m_.shared_prefill()) return {};
+    std::string e;
+    bool any_closed = false;
+    for (int c = 0; c < nc_; ++c) {
+        if (core::ExpertTier* tc = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr)
+            any_closed = any_closed || tc->closed_wanted(0) > 0;
+    }
+    if (!any_closed) return {};
+    release_short_prompt();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
+        if (!tc) continue;
+        if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        tc->grow_start();
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->grow_finish();
+    }
+    return {};
+}
+
 // A short read's workspaces stay for the next one: the tier planned for them.
 void Session::close_prompt_path(bool reset_prompt) {
     if (reset_prompt) in_prompt_ = false;
@@ -530,11 +578,15 @@ void Session::close_prompt_path(bool reset_prompt) {
     if (!t) return;
     if (short_prompt_) {
         bool keep_short = true;
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (core::device_memory(m_.card_device(0), free_b, total_b, why) &&
-            free_b < prefillp::kShortMargin + t->free_floor()) {
-            keep_short = false;
+        for (int c = 0; c < nc_; ++c) {
+            core::ExpertTier* tc = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (tc && core::device_memory(m_.card_device(c), free_b, total_b, why) &&
+                free_b < tc->free_floor()) {
+                keep_short = false;
+                break;
+            }
         }
         if (keep_short) {
             if (prefill_) prefill_->close_split_shares();

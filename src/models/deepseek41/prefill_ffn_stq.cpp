@@ -460,21 +460,28 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             ram_list.clear();
         }
         // Interleave RAM experts (!src.peer) evenly across each peer's local experts so copy_st_ RAM H2D overlaps
-        // 100% with local VRAM compute instead of stalling behind all local experts at the tail!
+        // 100% with local VRAM compute instead of stalling behind all local experts at the tail. For short/medium
+        // chunks (T < 1536) keep all on-peer small experts (ne <= kStqFusedRows) together at the front so
+        // StqPeerPrefill executes them in a single batched exl3_expert_grouped_v8 launch!
         for (size_t idx = 0; idx < planned_fast_order.size(); ++idx) {
             const size_t c = planned_fast_order[idx];
             auto& lst = mpeer_lists[c];
-            std::vector<ActiveExp> loc, rem_e;
+            std::vector<ActiveExp> loc_small, loc, rem_e;
             for (const ActiveExp& ae : lst) {
-                if (ae.src.peer) loc.push_back(ae);
-                else rem_e.push_back(ae);
+                if (ae.src.peer) {
+                    if (T < 1536 && ae.ne <= kStqFusedRows) loc_small.push_back(ae);
+                    else loc.push_back(ae);
+                } else {
+                    rem_e.push_back(ae);
+                }
             }
-            if (!loc.empty() && !rem_e.empty()) {
+            if (!loc_small.empty() || (!loc.empty() && !rem_e.empty())) {
                 std::vector<ActiveExp> mixed;
                 mixed.reserve(lst.size());
+                for (const ActiveExp& ae : loc_small) mixed.push_back(ae);
                 // Broadcast parents (idx 0, 1) forward x_f16 during the first few local experts; start RAM H2D
                 // after a tiny head lead so copy_st_ never contends with x_f16 P2P forwarding.
-                const size_t lead = (idx <= 1 && loc.size() > 4) ? 3 : 1;
+                const size_t lead = (idx <= 1 && loc.size() > 4 && loc_small.empty()) ? 3 : (loc.empty() ? 0 : 1);
                 size_t li = 0, ri = 0;
                 while (li < lead && li < loc.size()) mixed.push_back(loc[li++]);
                 const size_t rem_loc = loc.size() - li;
@@ -707,7 +714,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             for (const ActiveExp& ae : mpeer_lists[c])
                 if (ae.ne <= kStqFusedRows) any_peer_fused = true;
         }
-        const bool use_f16_bcast = (x_f16_ != nullptr) && (any_peer_f16_only || !any_peer_fused || T >= 512);
+        // Use batched FP32 v8 fused kernel on peers for short/medium agentic turns (T < 1536, where most experts have
+        // <= 24 rows) instead of forcing FP16 activations and 60x per-expert TC launches!
+        const bool use_f16_bcast = (x_f16_ != nullptr) && (any_peer_f16_only || !any_peer_fused || T >= 1536);
         const bool use_2hop = active_mpeers.size() >= 3 && (use_f16_bcast || !any_peer_f16_only);
         if (use_2hop) {
             // Contention-free 3-hop binary broadcast tree (0 shared TX/RX links on any hop!):

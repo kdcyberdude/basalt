@@ -256,6 +256,7 @@ public:
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
     // (batch_captured false). A batch window holds DsModel::batch_rows() rows, a segment at most a session's own window (kMaxT).
     int batch_rows() const override { return m_.batch_rows(); }
+    model::Result round_begin(int running) override;
     // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: with routed_experts()
     // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
@@ -275,6 +276,15 @@ protected:
     }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
+    int batch_order_stream(cudaStream_t dst, int stage) const override {
+        const int c = (stage == 0) ? 0 : head_;
+        cudaEvent_t ev = reserve_ev_on(c);
+        if (!ev) return 0;
+        core::OnDevice on(cs_[(size_t) c].dev);
+        return (cudaEventRecord(ev, stream_on(c)) == cudaSuccess && cudaStreamWaitEvent(dst, ev, 0) == cudaSuccess)
+                   ? 1
+                   : -1;
+    }
     // session_batch.cpp
     bool batch_ready() const override;
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
@@ -403,7 +413,8 @@ private:
     struct CardState {
         int dev = 0;
         cudaStream_t stream = nullptr, mix_st = nullptr, row_st = nullptr, eng_st = nullptr;
-        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr, feat_xfer_ev = nullptr;
+        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr, feat_xfer_ev = nullptr,
+                    reserve_ev = nullptr;
         std::vector<cudaEvent_t> eng_ev;
         float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
               *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr},
@@ -434,6 +445,9 @@ private:
     cudaEvent_t feat_ev_on(int c) const { return !split_ || c == card_ ? feat_ev_ : cs_[(size_t) c].feat_ev; }
     cudaEvent_t feat_xfer_ev_on(int c) const {
         return !split_ || c == card_ ? feat_xfer_ev_ : cs_[(size_t) c].feat_xfer_ev;
+    }
+    cudaEvent_t reserve_ev_on(int c) const {
+        return !split_ || c == card_ ? reserve_ev_ : cs_[(size_t) c].reserve_ev;
     }
     float* ekv_on(size_t k, int c) const { return !split_ || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
     float* erow_d_on(size_t k, int c) const { return !split_ || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
@@ -466,6 +480,7 @@ private:
     cudaEvent_t mix_ev_[4] = {};      // its fork and join points: attention sublayer, FFN sublayer
     cudaStream_t row_st_ = nullptr;   // the routed experts' rows, a branch beside the router
     cudaEvent_t row_ev_[2] = {};      // its fork and join
+    cudaEvent_t reserve_ev_ = nullptr; // GPU-side ordering of batch_reserve before batch_stage
     LayerOps* ops_ = nullptr;         // the layer state of the card that is current
     std::unique_ptr<LayerOps> op_[2]; // one per card, bound to its device and tier
     int nc_ = 1;                      // the cards the run divides its layers over

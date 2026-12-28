@@ -182,6 +182,7 @@ bool SessionRuntime::next_batch_window() {
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
+    bool round_yield_checked = false;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -195,7 +196,9 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
-        basalt::model::Result r = pool_back(b, want, true);
+        basalt::model::Result r = pool_back(b, want, true, /*force_yield=*/false, /*prompt_tokens=*/0,
+                                            /*skip_yield=*/round_yield_checked);
+        round_yield_checked = true;
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];

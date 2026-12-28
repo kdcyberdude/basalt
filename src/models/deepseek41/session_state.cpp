@@ -276,13 +276,15 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
 uint64_t Session::kv_room_wanted(int64_t) {
+    if (m_.shared_prefill()) return 0;   // lent slots are intentionally held by the reusable short-prompt workspace
     uint64_t want = 0;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
-        core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+        if (!t || t->closed_wanted(0) == 0) continue;
+        core::OnDevice here(cs_[(size_t) c].dev);
         size_t free_b = 0, total_b = 0;
-        if (t && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
     }
     return want;
 }
@@ -290,6 +292,7 @@ uint64_t Session::kv_room_wanted(int64_t) {
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
+    if (m_.shared_prefill()) return;   // round_begin() releases shared_prefill and reclaims cleanly before decode
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

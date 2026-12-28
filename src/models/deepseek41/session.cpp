@@ -62,6 +62,7 @@ void Session::free_card(int c) {
     if (eng_st_) cudaStreamDestroy(eng_st_);
     if (feat_ev_) cudaEventDestroy(feat_ev_);
     if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
+    if (reserve_ev_) cudaEventDestroy(reserve_ev_);
     for (cudaEvent_t e : row_ev_)
         if (e) cudaEventDestroy(e);
     if (row_st_) cudaStreamDestroy(row_st_);
@@ -267,7 +268,8 @@ bool Session::init_card(int card, std::string& err) {
          cudaEventCreateWithFlags(&eng_go_, cudaEventDisableTiming) == cudaSuccess &&
          cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&row_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&reserve_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
         err = "out of device memory for the session";
         return false;
@@ -326,7 +328,7 @@ void Session::set_card(int to) {
         std::swap(f##_, g.f); \
     } while (0)
     CARRY(stream); CARRY(mix_st); CARRY(row_st); CARRY(eng_st);
-    CARRY(eng_go); CARRY(feat_ev); CARRY(feat_xfer_ev);
+    CARRY(eng_go); CARRY(feat_ev); CARRY(feat_xfer_ev); CARRY(reserve_ev);
     for (int q = 0; q < 4; ++q) { std::swap(mix_ev_[q], k.mix_ev[q]); std::swap(mix_ev_[q], g.mix_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(row_ev_[q], k.row_ev[q]); std::swap(row_ev_[q], g.row_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(coef_f_[q], k.coef_f[q]); std::swap(coef_f_[q], g.coef_f[q]); }

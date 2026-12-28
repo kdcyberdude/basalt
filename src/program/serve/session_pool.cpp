@@ -336,7 +336,8 @@ bool SessionRuntime::release_partials(int b) {
 /// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
 /// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
 /// time, stopping as soon as the back fits, before the short path offers every idle conversation.
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens) {
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens,
+                                                bool skip_yield) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     basalt::model::Result r;
@@ -365,7 +366,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
                               parked == 1 ? "" : "s", s.kv_pool_line().c_str());
     } else {
-        const bool yielded = pool_yield(b, positions, solo, failed, prompt_tokens);
+        const bool yielded = skip_yield ? false : pool_yield(b, positions, solo, failed, prompt_tokens);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
