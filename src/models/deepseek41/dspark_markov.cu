@@ -519,80 +519,87 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf(const uint16_t* __rest
 }
 
 // Fused gather + confidence + Markov bias writing `col_batch` for stochastic sampling (batched).
-__global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
+// Uses bank-conflict-free sp[s][8][32] layout and block-wide 128B-coalesced reads/writes for logits and col_batch.
+template <int MAX_SLOTS>
+__global__ void __launch_bounds__(256) k_markov_bias_conf_batch_opt(
     const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
     const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, const int32_t* __restrict__ dtok_batch,
     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows, int conf_stride,
     float* __restrict__ col_batch, float* __restrict__ dconf_batch) {
-    constexpr int kUnroll = 2;
-    __shared__ float sp[kDsparkMaxBatchSlots][kMarkovRank];
+    constexpr int kUnroll = 4;
+    __shared__ float sp[MAX_SLOTS][8][32];
+    __shared__ float out_smem[MAX_SLOTS][32];
     __shared__ float red[8];
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int dst_lane = tid >> 3, dst_j = tid & 7;
 
     for (int s = 0; s < n_slots; ++s) {
         const int32_t tok = dtok_batch[(size_t) s * tok_stride + step_i];
-        sp[s][threadIdx.x] = bf16f(w1[(size_t) tok * kMarkovRank + threadIdx.x]);
+        sp[s][dst_j][dst_lane] = bf16f(w1[(size_t) tok * kMarkovRank + tid]);
     }
     __syncthreads();
 
     if ((int) blockIdx.x < n_slots && dconf_batch) {
         const int s = (int) blockIdx.x;
         const float* chp = conf_hp + ((size_t) s * conf_stride + step_i) * kMarkovRank;
-        float cs = chp[threadIdx.x] + conf_w_tail[threadIdx.x] * sp[s][threadIdx.x];
+        float cs = chp[tid] + conf_w_tail[tid] * sp[s][dst_j][dst_lane];
         cs = block_sum(cs, red);
-        if (threadIdx.x == 0) dconf_batch[(size_t) s * conf_stride + step_i] = 1.f / (1.f + expf(-cs));
+        if (tid == 0) dconf_batch[(size_t) s * conf_stride + step_i] = 1.f / (1.f + expf(-cs));
     }
 
-    const int warp_id = (int) blockIdx.x * 8 + warp;
-    const int total_warps = (int) gridDim.x * 8;
-    const size_t log_stride = (size_t) slot_logit_rows * n_vocab;
+    const size_t log_stride = (size_t) slot_logit_rows * (size_t) n_vocab;
+    const size_t log_step_off = (size_t) step_i * (size_t) n_vocab;
+    const int step_v = (int) gridDim.x * 32;
 
-    int v = warp_id * kUnroll;
-    const int step_v = total_warps * kUnroll;
-    const int limit_u = n_vocab - (kUnroll - 1);
-    for (; v < limit_u; v += step_v) {
-        uint4 qs[kUnroll];
+    for (int v0 = (int) blockIdx.x * 32; v0 < n_vocab; v0 += step_v) {
+        const int v_base = v0 + warp * kUnroll;
+        if (v_base + kUnroll <= n_vocab) {
+            uint4 qs[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u)
-            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
+            for (int u = 0; u < kUnroll; ++u)
+                qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v_base + u) * kMarkovRank + lane * 8));
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            float wv[8];
-            unpack_bf16_u4(qs[u], wv);
-            const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
-            float* col_p = col_batch + (v + u);
-            for (int s = 0; s < n_slots; ++s) {
-                float acc = 0.f;
+            for (int u = 0; u < kUnroll; ++u) {
+                float wv[8];
+                unpack_bf16_u4(qs[u], wv);
+                for (int s = 0; s < n_slots; ++s) {
+                    float acc = 0.f;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
-                    acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
+                    for (int j = 0; j < 4; ++j) {
+                        acc += wv[2 * j] * sp[s][2 * j][lane];
+                        acc += wv[2 * j + 1] * sp[s][2 * j + 1][lane];
+                    }
+                    acc = warp_sum(acc);
+                    if (lane == 0) out_smem[s][warp * kUnroll + u] = acc;
                 }
-                acc = warp_sum(acc);
-                if (lane == 0) *col_p = __ldg(log_p) + acc;
-                log_p += log_stride;
-                col_p += (size_t) n_vocab;
             }
-        }
-    }
-    for (; v < n_vocab; ++v) {
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
-        float wv[8];
-        unpack_bf16_u4(q, wv);
-        const float* log_p = logits + ((size_t) step_i * n_vocab + v);
-        float* col_p = col_batch + v;
-        for (int s = 0; s < n_slots; ++s) {
-            float acc = 0.f;
+        } else {
+            for (int u = 0; u < kUnroll && v_base + u < n_vocab; ++u) {
+                const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v_base + u) * kMarkovRank + lane * 8));
+                float wv[8];
+                unpack_bf16_u4(q, wv);
+                for (int s = 0; s < n_slots; ++s) {
+                    float acc = 0.f;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
-                acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
+                    for (int j = 0; j < 4; ++j) {
+                        acc += wv[2 * j] * sp[s][2 * j][lane];
+                        acc += wv[2 * j + 1] * sp[s][2 * j + 1][lane];
+                    }
+                    acc = warp_sum(acc);
+                    if (lane == 0) out_smem[s][warp * kUnroll + u] = acc;
+                }
             }
-            acc = warp_sum(acc);
-            if (lane == 0) *col_p = __ldg(log_p) + acc;
-            log_p += log_stride;
-            col_p += (size_t) n_vocab;
         }
+        __syncthreads();
+        const int vv = v0 + lane;
+        if (vv < n_vocab) {
+            for (int s = warp; s < n_slots; s += 8) {
+                const float lv = __ldg(logits + (size_t) s * log_stride + log_step_off + (size_t) vv);
+                col_batch[(size_t) s * (size_t) n_vocab + (size_t) vv] = lv + out_smem[s][lane];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -667,10 +674,17 @@ void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const
                                    int conf_stride, float* col_batch, float* dconf_batch, void* stream) {
     if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
         throw std::invalid_argument("dspark_markov_bias_conf_batch: shape");
-    const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
-    k_markov_bias_conf_batch<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
-        w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
-        conf_stride, col_batch, dconf_batch);
+    const int blocks = std::min(1024, std::max(n_slots, (n_vocab + 31) / 32));
+    auto st = (cudaStream_t) stream;
+    if (n_slots <= 16) {
+        k_markov_bias_conf_batch_opt<16><<<(unsigned) blocks, 256, 0, st>>>(
+            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
+            conf_stride, col_batch, dconf_batch);
+    } else {
+        k_markov_bias_conf_batch_opt<kDsparkMaxBatchSlots><<<(unsigned) blocks, 256, 0, st>>>(
+            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
+            conf_stride, col_batch, dconf_batch);
+    }
     check_cuda("dspark_markov_bias_conf_batch");
 }
 
