@@ -260,9 +260,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
-    // Distribute pinned RAM experts (> kStqFusedRows) across GPU 0 and fast x16 peers so RAM H2D runs across
-    // multiple independent PCIe x16 links in parallel instead of bottlenecking on GPU 0's single link.
+    // Plan PHB-aware 3-hop broadcast order FIRST using true per-card STQ throughput (HBM BW + TC compute),
+    // then distribute pinned RAM experts to minimize (hop_arrival_delay + compute_time), and finally interleave
+    // RAM experts inside each peer's execution list so RAM H2D overlaps 100% with local VRAM compute!
     std::vector<uint8_t> mpeer_fast(n_mpeers, 0);
+    std::vector<size_t> planned_fast_order, planned_slow_order;
     if (any_mpeer) {
         const auto& cr = tier_->card_share_rates();
         const double link0 = !cr.empty() ? cr[0].link0 : 0.0;
@@ -270,43 +272,151 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             if (!msp[c]) continue;
             mpeer_fast[c] = (c >= cr.size() || link0 <= 0.0 || cr[c].link1 >= 0.70 * link0) ? 1 : 0;
         }
+        // Cache true per-device STQ speed (measured HBM BW & compute capacity) and P2P performance rank once.
+        auto dev_stq_speed = [](int dev) -> std::pair<double, double> {
+            // Returns {eff_hbm_bytes_per_s, eff_tc_flops_per_s}.
+            static std::array<std::pair<double, double>, 16> cache{};
+            static std::array<bool, 16> ready{};
+            if (dev >= 0 && dev < 16 && ready[(size_t) dev]) return cache[(size_t) dev];
+            cudaDeviceProp prop{};
+            double hbm = 900e9, flops = 150e12;
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                int mem_khz = 0;
+                cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev);
+                // GDDR7/GDDR6X peak BW * 0.85 realistic copy/dequant efficiency.
+                const double peak_hbm = 2.0 * (double) mem_khz * 1e3 * ((double) prop.memoryBusWidth / 8.0);
+                if (peak_hbm > 100e9) hbm = 0.85 * peak_hbm;
+                // Empirically calibrated FP16xFP16->FP32 effective TC throughput per SM (sm_120 vs sm_89).
+                const double per_sm_tf = (prop.major >= 12) ? 1.15e12 : 0.98e12;
+                flops = std::max(50e12, (double) prop.multiProcessorCount * per_sm_tf);
+            }
+            if (dev >= 0 && dev < 16) {
+                cache[(size_t) dev] = {hbm, flops};
+                ready[(size_t) dev] = true;
+            }
+            return {hbm, flops};
+        };
+        auto p2p_rank = [](int src_dev, int dst_dev) -> int {
+            if (src_dev == dst_dev) return 0;
+            int rank = 100;
+            if (cudaDeviceGetP2PAttribute(&rank, cudaDevP2PAttrPerformanceRank, src_dev, dst_dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                rank = 100;
+            }
+            return rank;
+        };
+        const double dq_bytes = 2.0 * (double) (3ull * (uint64_t) n * (uint64_t) ff * 2ull); // write + read FP16 weights
+        const double flops_per_row = 2.0 * 3.0 * (double) n * (double) ff;
+        auto exp_sec = [&](size_t c, int64_t ne) -> double {
+            const auto [hbm, flops] = dev_stq_speed(msp[c]->peer_device());
+            const double t_dq = dq_bytes / hbm;
+            const double t_gemm = (flops_per_row * (double) ne) / flops;
+            // dequant on dq_st_ overlaps GEMM on comp_st_, with ~30% SM/HBM contention overhead.
+            return std::max(t_dq, t_gemm) + 0.30 * std::min(t_dq, t_gemm);
+        };
+        std::vector<double> local_sec(n_mpeers, 0.0);
+        std::vector<size_t> fast_ids, slow_ids;
+        for (size_t c = 0; c < n_mpeers; ++c) {
+            if (!msp[c]) continue;
+            for (const ActiveExp& ae : mpeer_lists[c]) local_sec[c] += exp_sec(c, ae.ne);
+            if (mpeer_fast[c]) fast_ids.push_back(c);
+            else if (!mpeer_lists[c].empty()) slow_ids.push_back(c);
+        }
+        // Build PHB-aware 3-hop broadcast order among fast x16 peers:
+        //   Hop 1 (p[0]): slowest-computing fast peer (e.g. 4090 GPU 3)
+        //   Hop 2 (p[2], fed from p[0]): p[0]'s lowest-rank (PHB) peer among remaining slowest cards (e.g. 4090 GPU 4)
+        //   Hop 2 (p[1], fed from G0):   next slowest remaining card (e.g. 4090 GPU 5, which also feeds PHB leaf GPU 6!)
+        //   Hop 3 (p[3], fed from G0):   G0's PHB partner if remaining (e.g. 5090 GPU 1)
+        //   Hop 3 (p[4], fed from p[0]): remaining fast peer (e.g. 5090 GPU 2)
+        if (fast_ids.size() >= 3) {
+            std::vector<size_t> rem = fast_ids;
+            std::stable_sort(rem.begin(), rem.end(), [&](size_t a, size_t b) { return local_sec[a] > local_sec[b]; });
+            auto take_idx = [&](size_t pos) {
+                size_t v = rem[pos];
+                rem.erase(rem.begin() + (ptrdiff_t) pos);
+                return v;
+            };
+            const size_t p0 = take_idx(0);
+            // Prefer p0's PHB partner for p2 (receives from p0 at Hop 2) if it's among the slower tier (>= 85% of max rem).
+            size_t p2_pos = 0;
+            const double slow_thresh = 0.85 * local_sec[rem[0]];
+            int best_r0 = p2p_rank(msp[p0]->peer_device(), msp[rem[0]]->peer_device());
+            for (size_t i = 1; i < rem.size(); ++i) {
+                if (local_sec[rem[i]] < slow_thresh) continue;
+                const int r = p2p_rank(msp[p0]->peer_device(), msp[rem[i]]->peer_device());
+                if (r < best_r0) { best_r0 = r; p2_pos = i; }
+            }
+            const size_t p2 = take_idx(p2_pos);
+            // Prefer a peer that is PHB with slow_ids[0] for p1 (since p1 feeds p5 = slow_ids[0] at Hop 3!).
+            size_t p1_pos = 0;
+            if (!slow_ids.empty() && rem.size() > 1) {
+                const double s_thr = 0.85 * local_sec[rem[0]];
+                int best_rs = p2p_rank(msp[rem[0]]->peer_device(), msp[slow_ids[0]]->peer_device());
+                for (size_t i = 1; i < rem.size(); ++i) {
+                    if (local_sec[rem[i]] < s_thr) continue;
+                    const int r = p2p_rank(msp[rem[i]]->peer_device(), msp[slow_ids[0]]->peer_device());
+                    if (r < best_rs) { best_rs = r; p1_pos = i; }
+                }
+            }
+            const size_t p1 = take_idx(p1_pos);
+            planned_fast_order = {p0, p1, p2};
+            // Among remaining Hop-3 peers, put main_device's PHB partner first (p[3], fed directly by GPU 0!).
+            if (!rem.empty()) {
+                int main_dev = 0;
+                cudaGetDevice(&main_dev);
+                size_t p3_pos = 0;
+                int best_rm = p2p_rank(main_dev, msp[rem[0]]->peer_device());
+                for (size_t i = 1; i < rem.size(); ++i) {
+                    const int r = p2p_rank(main_dev, msp[rem[i]]->peer_device());
+                    if (r < best_rm) { best_rm = r; p3_pos = i; }
+                }
+                planned_fast_order.push_back(take_idx(p3_pos));
+                for (size_t c : rem) planned_fast_order.push_back(c);
+            }
+        } else {
+            planned_fast_order = fast_ids;
+            std::stable_sort(planned_fast_order.begin(), planned_fast_order.end(),
+                             [&](size_t a, size_t b) { return local_sec[a] > local_sec[b]; });
+        }
+        planned_slow_order = slow_ids;
+
         if (!ram_list.empty()) {
-            // Distribute pinned RAM experts across fast x16 peers weighted by estimated finish time (local compute
-            // load / card_rows1) so faster 5090 peers absorb RAM experts instead of overloading slower 4090 peers.
-            std::vector<size_t> fast_ids;
-            for (size_t c = 0; c < n_mpeers; ++c)
-                if (mpeer_fast[c]) fast_ids.push_back(c);
-            if (!fast_ids.empty()) {
+            if (!planned_fast_order.empty()) {
                 std::sort(ram_list.begin(), ram_list.end(),
                           [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
-                auto exp_work_f = [](int64_t ne) -> double {
-                    return ne > kStqFusedRows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
-                };
-                std::vector<double> inv_rows(n_mpeers, 1.0);
-                std::vector<double> peer_time(n_mpeers, 0.0);
-                for (size_t c : fast_ids) {
-                    const double r1 = (c < cr.size() && cr[c].rows1 > 0.0) ? cr[c].rows1 : 1.0;
-                    inv_rows[c] = 1.0 / r1;
-                    double wsum = 0.0;
-                    for (const ActiveExp& ae : mpeer_lists[c]) wsum += exp_work_f(ae.ne);
-                    peer_time[c] = wsum * inv_rows[c];
+                const double x_bytes = (double) T * (double) n * (x_f16_ != nullptr ? 2.0 : 4.0);
+                const double bw_hop = (link0 > 0.0) ? link0 : 26e9;
+                const double t_hop = x_bytes / bw_hop;
+                std::vector<double> hop_sec(n_mpeers, 0.0);
+                for (size_t idx = 0; idx < planned_fast_order.size(); ++idx) {
+                    const size_t c = planned_fast_order[idx];
+                    const int hop = (idx == 0) ? 1 : ((idx <= 2) ? 2 : 3);
+                    hop_sec[c] = (double) hop * t_hop;
                 }
-                const uint64_t main_cap_bytes = (x_f16_ != nullptr && fast_ids.size() >= 2) ? 0 : (128ull << 20);
+                std::vector<double> finish_sec(n_mpeers, 0.0);
+                std::vector<double> h2d_sec(n_mpeers, 0.0);
+                for (size_t c : planned_fast_order) finish_sec[c] = hop_sec[c] + local_sec[c];
+                const uint64_t main_cap_bytes = (x_f16_ != nullptr && planned_fast_order.size() >= 2) ? 0 : (128ull << 20);
                 uint64_t main_ram_bytes = 0;
                 for (const ActiveExp& ae : ram_list) {
-                    const double ew = exp_work_f(ae.ne);
                     int best_c = -1;
                     double best_t = 1e30;
-                    for (size_t c : fast_ids) {
-                        const double cand_t = peer_time[c] + ew * inv_rows[c];
+                    for (size_t c : planned_fast_order) {
+                        const double t_comp = finish_sec[c] + exp_sec(c, ae.ne);
+                        const double link_c = (c < cr.size() && cr[c].link1 > 0.0) ? cr[c].link1 : 25e9;
+                        const double t_h2d = hop_sec[c] + h2d_sec[c] + (double) ae.ebytes / link_c;
+                        const double cand_t = std::max(t_comp, t_h2d);
                         if (cand_t < best_t) {
                             best_t = cand_t;
                             best_c = (int) c;
                         }
                     }
                     if (best_c >= 0 && (main_ram_bytes >= main_cap_bytes || x_f16_ != nullptr)) {
-                        mpeer_lists[(size_t) best_c].push_back(ae);
-                        peer_time[(size_t) best_c] = best_t;
+                        const size_t bc = (size_t) best_c;
+                        mpeer_lists[bc].push_back(ae);
+                        finish_sec[bc] += exp_sec(bc, ae.ne);
+                        const double link_c = (bc < cr.size() && cr[bc].link1 > 0.0) ? cr[bc].link1 : 25e9;
+                        h2d_sec[bc] += (double) ae.ebytes / link_c;
                     } else {
                         other.push_back(ae);
                         main_ram_bytes += ae.ebytes;
@@ -316,6 +426,38 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 other.insert(other.end(), ram_list.begin(), ram_list.end());
             }
             ram_list.clear();
+        }
+        // Interleave RAM experts (!src.peer) evenly across each peer's local experts so copy_st_ RAM H2D overlaps
+        // 100% with local VRAM compute instead of stalling behind all local experts at the tail!
+        for (size_t idx = 0; idx < planned_fast_order.size(); ++idx) {
+            const size_t c = planned_fast_order[idx];
+            auto& lst = mpeer_lists[c];
+            std::vector<ActiveExp> loc, rem_e;
+            for (const ActiveExp& ae : lst) {
+                if (ae.src.peer) loc.push_back(ae);
+                else rem_e.push_back(ae);
+            }
+            if (!loc.empty() && !rem_e.empty()) {
+                std::vector<ActiveExp> mixed;
+                mixed.reserve(lst.size());
+                // Broadcast parents (idx 0, 1) forward x_f16 during the first few local experts; start RAM H2D
+                // after a tiny head lead so copy_st_ never contends with x_f16 P2P forwarding.
+                const size_t lead = (idx <= 1 && loc.size() > 4) ? 3 : 1;
+                size_t li = 0, ri = 0;
+                while (li < lead && li < loc.size()) mixed.push_back(loc[li++]);
+                const size_t rem_loc = loc.size() - li;
+                const size_t n_ram = rem_e.size();
+                size_t emitted_loc = 0;
+                while (li < loc.size() || ri < n_ram) {
+                    if (ri < n_ram && (li >= loc.size() || emitted_loc * n_ram >= ri * rem_loc)) {
+                        mixed.push_back(rem_e[ri++]);
+                    } else {
+                        mixed.push_back(loc[li++]);
+                        ++emitted_loc;
+                    }
+                }
+                lst.swap(mixed);
+            }
         }
         // Keep slow x8 peers computing locally at Hop 3 (fed from a Hop-2 peer, zero GPU 0 TX contention) unless
         // their active blobs are strictly smaller than x_f16 RX + row return TX.
@@ -375,35 +517,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     bool mpeer_ring_reduce = false;
     if (any_mpeer) {
         int64_t ring_rows = 0;
-        // Order fast x16 peers by DESCENDING estimated compute time (slowest-computing cards like 4090s first so
-        // they receive x_f16 at Hop 1-2 while faster 5090s receive x_f16 at Hop 3 and finish simultaneously!),
-        // followed by any slow x8 leaves at the tail (fed from a Hop-2 peer with zero GPU 0 TX contention).
-        const auto& cr_ord = tier_->card_share_rates();
-        std::vector<double> est_comp(n_mpeers, 0.0);
-        for (size_t c = 0; c < n_mpeers; ++c) {
+        // Preserve the PHB-aware Hop-1/2/3 broadcast order computed above!
+        for (size_t c : planned_fast_order) {
             if (mpeer_lists[c].empty()) continue;
-            const double r1 = (c < cr_ord.size() && cr_ord[c].rows1 > 0.0) ? cr_ord[c].rows1 : 1.0;
-            double wsum = 0.0;
-            for (const ActiveExp& ae : mpeer_lists[c])
-                wsum += ae.ne > kStqFusedRows ? (320.0 + 0.70 * (double) ae.ne) : (40.0 + (double) ae.ne);
-            est_comp[c] = wsum / r1;
-        }
-        std::vector<size_t> fast_act, slow_act;
-        for (size_t c = 0; c < n_mpeers; ++c) {
-            if (mpeer_lists[c].empty()) continue;
-            if (mpeer_fast[c]) fast_act.push_back(c);
-            else slow_act.push_back(c);
-        }
-        std::stable_sort(fast_act.begin(), fast_act.end(),
-                         [&](size_t a, size_t b) { return est_comp[a] > est_comp[b]; });
-        for (size_t c : fast_act) {
             active_mpeers.push_back(c);
             if (msp[c]->has_reduce()) {
                 ring_mpeers.push_back(c);
                 for (const ActiveExp& ae : mpeer_lists[c]) ring_rows += ae.ne;
             }
         }
-        for (size_t c : slow_act) active_mpeers.push_back(c);
+        for (size_t c : planned_slow_order) {
+            if (!mpeer_lists[c].empty()) active_mpeers.push_back(c);
+        }
         const int64_t rows_cap = (int64_t) cap_ * (int64_t) K;
         // Use pipelined ring reduce-scatter across fast x16 peers whenever their combined rows exceed T and fit in
         // `rows_` (`cap_ * K`); slow x8 peers stream their few rows directly to `rows_` overlapped with compute so

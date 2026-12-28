@@ -531,9 +531,11 @@ struct StqPeerPrefill::Impl {
                     "upload pair"))
                 return;
         }
-        if (!ck(cudaEventRecord(x_on_peer_ev_, copy_st_), "record x_on_peer")) return;
+        if (!job.x_pre_staged) {
+            if (!ck(cudaEventRecord(x_on_peer_ev_, copy_st_), "record x_on_peer")) return;
+        }
         if (!ck(cudaEventRecord(tok_safe_ev_[job.tok_slot], copy_st_), "record tok_safe")) return;
-        if (!ck(cudaStreamWaitEvent(comp_st_, x_on_peer_ev_, 0), "comp wait x_on_peer")) return;
+        if (!ck(cudaStreamWaitEvent(comp_st_, tok_safe_ev_[job.tok_slot], 0), "comp wait tok_safe")) return;
         if (job.reduce_out) {
             if (!ck(cudaStreamWaitEvent(comp_st_, acc_free_ev_, 0), "wait acc_free")) return;
             if (!ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[0], 0), "wait out0_free")) return;
