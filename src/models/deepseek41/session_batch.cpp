@@ -474,8 +474,15 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                         }
                         const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
                         if (!kvw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
-                        dense_f32(*kvw, wr.batch_erow_d[k] + ro * row_floats, q8_, wr.batch_ekv, (int) row_floats,
-                                  (int) (5 * n), Rh, st);
+                        if (kvw->type == 46 && wr.q8_pack && Rh >= 6 && (row_floats % 128) == 0 && (5 * n) % 16 == 0) {
+                            kernels::native_quantize_q8_1(wr.batch_erow_d[k] + ro * row_floats, q8_, (int) row_floats, Rh, st);
+                            kernels::native_mxfp8_pack_act(q8_, wr.q8_pack, (int) row_floats, Rh, st);
+                            kernels::native_mxfp8_mmvq_packed(kvw->ptr, wr.q8_pack, wr.batch_ekv, (int) row_floats,
+                                                              (int) (5 * n), Rh, st);
+                        } else {
+                            dense_f32(*kvw, wr.batch_erow_d[k] + ro * row_floats, q8_, wr.batch_ekv, (int) row_floats,
+                                      (int) (5 * n), Rh, st);
+                        }
                         engram_apply(wr.batch_ekv, (const float*) gw->ptr, nullptr, Rh, ea, xh, st);
                     } else {
                         for (int i = s0; i < s1; ++i) {
@@ -622,7 +629,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 }
                 const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
                 if (!kvw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
-                dense_f32(*kvw, wr.batch_erow_d[k], q8_, wr.batch_ekv, (int) row_floats, (int) (5 * n), R, st);
+                if (kvw->type == 46 && wr.q8_pack && R >= 6 && (row_floats % 128) == 0 && (5 * n) % 16 == 0) {
+                    kernels::native_quantize_q8_1(wr.batch_erow_d[k], q8_, (int) row_floats, R, st);
+                    kernels::native_mxfp8_pack_act(q8_, wr.q8_pack, (int) row_floats, R, st);
+                    kernels::native_mxfp8_mmvq_packed(kvw->ptr, wr.q8_pack, wr.batch_ekv, (int) row_floats,
+                                                      (int) (5 * n), R, st);
+                } else {
+                    dense_f32(*kvw, wr.batch_erow_d[k], q8_, wr.batch_ekv, (int) row_floats, (int) (5 * n), R, st);
+                }
                 engram_apply(wr.batch_ekv, (const float*) gw->ptr, nullptr, R, ea, x_, st);
             } else {
                 for (int i = 0; i < v.n; ++i) {

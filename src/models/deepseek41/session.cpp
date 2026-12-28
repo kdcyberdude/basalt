@@ -220,7 +220,14 @@ bool Session::init_card(int card, std::string& err) {
             w->batch_erow_h.push_back(bh);
             w->batch_erow_d.push_back(bd);
         }
-        if (ok && !en.layers.empty()) ok = w->buf(w->batch_ekv, 5 * n * (size_t) B);
+        if (ok && !en.layers.empty()) {
+            ok = w->buf(w->batch_ekv, 5 * n * (size_t) B);
+            if (ok && cols > 0 && cols % 128 == 0) {
+                uint8_t* qp = nullptr;
+                ok = w->buf(qp, kernels::native_mxfp8_packed_bytes((int) cols, B));
+                w->q8_pack = qp;
+            }
+        }
         uint8_t* q8 = nullptr;
         ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
         w->q8 = q8;

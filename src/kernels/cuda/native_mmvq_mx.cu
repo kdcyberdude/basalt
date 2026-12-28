@@ -813,12 +813,12 @@ void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y,
             const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 63) / 64));
             launch_pdl(mx_mmvq_kernel<46, 8, 32, false, 16, 0, false, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
         }
-    } else if (nb >= 48 && ncols > 16) {
+    } else if (nb >= 32 && ncols > 16) {
         if (ncols <= 32) {
             const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 31) / 32));
             launch_pdl(mx_mmvq_kernel<46, 4, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
         } else {
-            // Single weight pass for 33..64 columns (wq_b nb=48, sh_down nb=72) with STACK:0.
+            // Single weight pass for 33..64 columns (wq_b nb=40, sh_down nb=72, engram_kv nb=64) with STACK:0.
             const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 63) / 64));
             launch_pdl(mx_mmvq_kernel<46, 8, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
         }
@@ -865,7 +865,7 @@ void native_mxfp8_mmvq_pair_packed(const void* weights0, const void* weights1, c
             const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 63) / 64));
             launch_pdl(mx_mmvq_pair_kernel<46, 8, 32, 16, true>, grid, dim3(1024), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
         }
-    } else if (nb >= 48 && ncols > 16) {
+    } else if (nb >= 32 && ncols > 16) {
         if (ncols <= 32) {
             const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 31) / 32));
             launch_pdl(mx_mmvq_pair_kernel<46, 4, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);

@@ -80,7 +80,7 @@ struct WindowRows {
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
-    void *am_ws = nullptr, *q8 = nullptr;
+    void *am_ws = nullptr, *q8 = nullptr, *q8_pack = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
     // Batched Engram staging (one mapped host row buffer per Engram layer + shared projected KV buffer)
