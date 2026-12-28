@@ -86,7 +86,7 @@ __global__ void hc_partial_kernel(const float* __restrict__ x, const float* __re
 // columns in order, the warp tree, then the warps in order from 0), so the bits are the same.
 constexpr int kHcTok = 8;
 constexpr int kHcMaxV = 3;   // float4 a thread holds per token: flat / kHcSplits / 4 <= kHcMaxV * kThreads
-constexpr int kHcTokMin = 64;  // tokens from which hc_mixes takes this kernel
+constexpr int kHcTokMin = 128;  // tokens from which hc_mixes takes this kernel (keep R=64 on 512-CTA 3-mix kernel)
 __global__ void __launch_bounds__(kThreads) hc_partial_tok_kernel(const float* __restrict__ x, const float* __restrict__ fn,
                                                                   int flat, float* __restrict__ ws) {
     __shared__ float red[kSlots][kHcTok][kThreads / 32];
