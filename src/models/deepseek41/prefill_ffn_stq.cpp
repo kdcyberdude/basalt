@@ -272,33 +272,42 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             mpeer_fast[c] = (c >= cr.size() || link0 <= 0.0 || cr[c].link1 >= 0.70 * link0) ? 1 : 0;
         }
         if (!ram_list.empty()) {
-            // Collect fast x16 peers eligible for parallel RAM H2D offload: spreading RAM experts across M
-            // independent PCIe x16 links gives up to M× H2D bandwidth (~123 GB/s DDR5) AND keeps GPU 0's single
-            // PCIe x16 link completely clear for x-broadcast and reduced-output gather.
+            // Distribute pinned RAM experts across fast x16 peers weighted by estimated finish time (local compute
+            // load / card_rows1) so faster 5090 peers absorb RAM experts instead of overloading slower 4090 peers.
             std::vector<size_t> fast_ids;
             for (size_t c = 0; c < n_mpeers; ++c)
                 if (mpeer_fast[c]) fast_ids.push_back(c);
             if (!fast_ids.empty()) {
                 std::sort(ram_list.begin(), ram_list.end(),
-                          [](const ActiveExp& a, const ActiveExp& b) { return a.ebytes > b.ebytes; });
-                // For T >= 512 keep GPU 0 H2D at 0 so GPU 0's single PCIe x16 link stays 100% uncontended for
-                // x-broadcast and serialized reduced-output gather. Spread RAM experts evenly across all fast x16
-                // peers (so no single peer's PCIe link gets overloaded during broadcast).
+                          [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+                auto exp_work_f = [](int64_t ne) -> double {
+                    return ne > kStqFusedRows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
+                };
+                std::vector<double> inv_rows(n_mpeers, 1.0);
+                std::vector<double> peer_time(n_mpeers, 0.0);
+                for (size_t c : fast_ids) {
+                    const double r1 = (c < cr.size() && cr[c].rows1 > 0.0) ? cr[c].rows1 : 1.0;
+                    inv_rows[c] = 1.0 / r1;
+                    double wsum = 0.0;
+                    for (const ActiveExp& ae : mpeer_lists[c]) wsum += exp_work_f(ae.ne);
+                    peer_time[c] = wsum * inv_rows[c];
+                }
                 const uint64_t main_cap_bytes = (T >= 512 && fast_ids.size() >= 2) ? 0 : (128ull << 20);
                 uint64_t main_ram_bytes = 0;
-                std::vector<uint64_t> peer_ram_bytes(n_mpeers, 0);
                 for (const ActiveExp& ae : ram_list) {
+                    const double ew = exp_work_f(ae.ne);
                     int best_c = -1;
-                    uint64_t best_sc = (main_ram_bytes < main_cap_bytes) ? main_ram_bytes : UINT64_MAX;
+                    double best_t = 1e30;
                     for (size_t c : fast_ids) {
-                        if (peer_ram_bytes[c] < best_sc) {
-                            best_sc = peer_ram_bytes[c];
+                        const double cand_t = peer_time[c] + ew * inv_rows[c];
+                        if (cand_t < best_t) {
+                            best_t = cand_t;
                             best_c = (int) c;
                         }
                     }
-                    if (best_c >= 0) {
+                    if (best_c >= 0 && (main_ram_bytes >= main_cap_bytes || T >= 512)) {
                         mpeer_lists[(size_t) best_c].push_back(ae);
-                        peer_ram_bytes[(size_t) best_c] += ae.ebytes;
+                        peer_time[(size_t) best_c] = best_t;
                     } else {
                         other.push_back(ae);
                         main_ram_bytes += ae.ebytes;
@@ -309,9 +318,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
             ram_list.clear();
         }
-        // For slow (e.g. PCIe x8) peers, compare the total x8 link bytes of running remotely (x_f16 RX + rows TX)
-        // against pulling their active blobs directly onto idle GPU 0 (blob TX only, zero x_f16 RX, zero gather
-        // contention). Pull the slow peer's active list to GPU 0 whenever pulling moves fewer (or ~equal) bytes.
+        // Keep slow x8 peers computing locally at Hop 3 (fed from a Hop-2 peer, zero GPU 0 TX contention) unless
+        // their active blobs are strictly smaller than x_f16 RX + row return TX.
         if (x_f16_ != nullptr && T >= 1024) {
             const uint64_t x_f16_b = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
             for (size_t c = 0; c < n_mpeers; ++c) {
@@ -322,7 +330,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     rows_b += (uint64_t) ae.ne * (uint64_t) n * sizeof(float);
                 }
                 const uint64_t remote_b = x_f16_b + std::min<uint64_t>(rows_b, (uint64_t) T * (uint64_t) n * sizeof(float) * 2);
-                if (blob_b * 100 <= remote_b * 135) {
+                if (blob_b <= remote_b) {
                     other.insert(other.end(), mpeer_lists[c].begin(), mpeer_lists[c].end());
                     mpeer_lists[c].clear();
                 }
@@ -365,19 +373,35 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     bool mpeer_ring_reduce = false;
     if (any_mpeer) {
         int64_t ring_rows = 0;
-        // Place fast x16 peers first so 2-hop broadcast roots are always fast x16 links, never x8 leaves.
-        for (int pass = 0; pass < 2; ++pass) {
-            for (size_t c = 0; c < n_mpeers; ++c) {
-                if (mpeer_lists[c].empty()) continue;
-                const bool is_fast = mpeer_fast[c] != 0;
-                if ((pass == 0) != is_fast) continue;
-                active_mpeers.push_back(c);
-                if (is_fast && msp[c]->has_reduce()) {
-                    ring_mpeers.push_back(c);
-                    for (const ActiveExp& ae : mpeer_lists[c]) ring_rows += ae.ne;
-                }
+        // Order fast x16 peers by DESCENDING estimated compute time (slowest-computing cards like 4090s first so
+        // they receive x_f16 at Hop 1-2 while faster 5090s receive x_f16 at Hop 3 and finish simultaneously!),
+        // followed by any slow x8 leaves at the tail (fed from a Hop-2 peer with zero GPU 0 TX contention).
+        const auto& cr_ord = tier_->card_share_rates();
+        std::vector<double> est_comp(n_mpeers, 0.0);
+        for (size_t c = 0; c < n_mpeers; ++c) {
+            if (mpeer_lists[c].empty()) continue;
+            const double r1 = (c < cr_ord.size() && cr_ord[c].rows1 > 0.0) ? cr_ord[c].rows1 : 1.0;
+            double wsum = 0.0;
+            for (const ActiveExp& ae : mpeer_lists[c])
+                wsum += ae.ne > kStqFusedRows ? (320.0 + 0.70 * (double) ae.ne) : (40.0 + (double) ae.ne);
+            est_comp[c] = wsum / r1;
+        }
+        std::vector<size_t> fast_act, slow_act;
+        for (size_t c = 0; c < n_mpeers; ++c) {
+            if (mpeer_lists[c].empty()) continue;
+            if (mpeer_fast[c]) fast_act.push_back(c);
+            else slow_act.push_back(c);
+        }
+        std::stable_sort(fast_act.begin(), fast_act.end(),
+                         [&](size_t a, size_t b) { return est_comp[a] > est_comp[b]; });
+        for (size_t c : fast_act) {
+            active_mpeers.push_back(c);
+            if (msp[c]->has_reduce()) {
+                ring_mpeers.push_back(c);
+                for (const ActiveExp& ae : mpeer_lists[c]) ring_rows += ae.ne;
             }
         }
+        for (size_t c : slow_act) active_mpeers.push_back(c);
         const int64_t rows_cap = (int64_t) cap_ * (int64_t) K;
         // Use pipelined ring reduce-scatter across fast x16 peers whenever their combined rows exceed T and fit in
         // `rows_` (`cap_ * K`); slow x8 peers stream their few rows directly to `rows_` overlapped with compute so
@@ -527,9 +551,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         const bool use_f16_bcast = (x_f16_ != nullptr) && (any_peer_f16_only || !any_peer_fused || T >= 512);
         const bool use_2hop = active_mpeers.size() >= 3 && (use_f16_bcast || !any_peer_f16_only);
         if (use_2hop) {
-            // Contention-free broadcast tree: if a slow x8 leaf is present at active_mpeers[5], launch it at Hop 1
-            // alongside p[0] (absorbing ~13 GB/s of GPU 0 TX while p[0] takes the rest) so the x8 leaf finishes
-            // streaming its output rows BEFORE fast peers begin their S=4 serialized gather into GPU 0!
+            // Contention-free 3-hop binary broadcast tree (0 shared TX/RX links on any hop!):
+            //   Hop 1: G0   -> p[0] (slowest fast peer)
+            //   Hop 2: G0   -> p[1] || p[0] -> p[2]
+            //   Hop 3: G0   -> p[3] || p[0] -> p[4] || p[1] -> p[5] (slow x8 leaf, zero G0/fast-peer contention!)
             auto stage_one = [&](size_t idx, StqPeerPrefill* src_p, void* order_ev) -> bool {
                 const size_t c = active_mpeers[idx];
                 const bool need_w = mpeer_in_ring[c] != 0;
@@ -537,40 +562,32 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                                             x_pre_staged ? (void*) x_f16_ev_ : nullptr, src_p, err,
                                             need_w ? w : nullptr, need_w ? T * K : 0, order_ev);
             };
-            const bool early_slow_leaf = (active_mpeers.size() == 6 && !mpeer_fast[active_mpeers[5]]);
-            if (early_slow_leaf) {
-                if (!stage_one(0, nullptr, nullptr) ||
-                    !stage_one(5, nullptr, nullptr) ||
-                    !stage_one(1, msp[active_mpeers[0]], msp[active_mpeers[0]]->x_on_peer_ev()) ||
-                    !stage_one(2, nullptr, msp[active_mpeers[5]]->x_on_peer_ev()) ||
-                    !stage_one(3, msp[active_mpeers[0]], msp[active_mpeers[1]]->x_on_peer_ev()) ||
-                    !stage_one(4, msp[active_mpeers[1]], msp[active_mpeers[1]]->x_on_peer_ev()))
-                    return false;
-            } else {
-                for (size_t idx = 0; idx < active_mpeers.size(); ++idx) {
-                    StqPeerPrefill* src_p = nullptr;
-                    void* order_ev = nullptr;
-                    if (idx == 0) {
-                        src_p = nullptr;
-                        order_ev = nullptr;
-                    } else if (idx == 1) {
-                        src_p = nullptr;
-                        order_ev = msp[active_mpeers[0]]->x_on_peer_ev();
-                    } else if (idx == 2) {
-                        src_p = msp[active_mpeers[0]];
-                        order_ev = msp[active_mpeers[0]]->x_on_peer_ev();
-                    } else if (idx == 3) {
-                        src_p = msp[active_mpeers[0]];
-                        order_ev = msp[active_mpeers[2]]->x_on_peer_ev();
-                    } else if (idx == 4) {
-                        src_p = msp[active_mpeers[1]];
-                        order_ev = msp[active_mpeers[1]]->x_on_peer_ev();
-                    } else {
-                        src_p = msp[active_mpeers[(idx - 1) / 2]];
-                        order_ev = msp[active_mpeers[idx - 2]]->x_on_peer_ev();
-                    }
-                    if (!stage_one(idx, src_p, order_ev)) return false;
+            for (size_t idx = 0; idx < active_mpeers.size(); ++idx) {
+                StqPeerPrefill* src_p = nullptr;
+                void* order_ev = nullptr;
+                if (idx == 0) {
+                    src_p = nullptr;
+                    order_ev = nullptr;
+                } else if (idx == 1) {
+                    src_p = nullptr;
+                    order_ev = msp[active_mpeers[0]]->x_on_peer_ev();
+                } else if (idx == 2) {
+                    src_p = msp[active_mpeers[0]];
+                    order_ev = msp[active_mpeers[0]]->x_on_peer_ev();
+                } else if (idx == 3) {
+                    src_p = nullptr;
+                    order_ev = msp[active_mpeers[1]]->x_on_peer_ev();
+                } else if (idx == 4) {
+                    src_p = msp[active_mpeers[0]];
+                    order_ev = msp[active_mpeers[2]]->x_on_peer_ev();
+                } else if (idx == 5) {
+                    src_p = msp[active_mpeers[1]];
+                    order_ev = msp[active_mpeers[1]]->x_on_peer_ev();
+                } else {
+                    src_p = msp[active_mpeers[(idx - 1) / 2]];
+                    order_ev = msp[active_mpeers[idx - 2]]->x_on_peer_ev();
                 }
+                if (!stage_one(idx, src_p, order_ev)) return false;
             }
         }
         for (size_t idx = 0; idx < active_mpeers.size(); ++idx) {
