@@ -22,7 +22,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
-        const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
+        // Cap planned workspace tokens to the maximum chunk size this session will actually execute (prefill_alone_rows
+        // = kHomeChunk = 8192, or r.n_tokens if a caller sends larger) so multi-chunk prompts (e.g. 20K..512K) never
+        // over-reserve a 16K workspace and double-lend/wipe out GPU 0's warm VRAM expert tier.
+        const int chunk_cap = std::max(r.n_tokens, prefill_alone_rows());
+        const int plan_tokens = std::min(prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more), chunk_cap);
         reopen_plan_ = 0;
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
