@@ -173,6 +173,14 @@ private:
     };
     // prefill_ffn_ahead.cpp
     StqPeerPrefill* stq_peer_for(int tl) const;
+    bool has_any_stq_peer(int tl) const {
+        if (stq_peer_for(tl) != nullptr) return true;
+        if (tier_ && tier_->peer_split().on()) {
+            for (const auto& sp : stq_peers_)
+                if (sp && sp->is_open()) return true;
+        }
+        return false;
+    }
     const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
     int share_count() const;
@@ -342,7 +350,13 @@ private:
     static constexpr int kTreeRing = 4;           // 4-layer event ring so host never resets an in-flight event
     std::vector<int> tree_ev_dev_;
     std::vector<std::vector<cudaEvent_t>> tree_ev_;  // [card][ring * kTreeBanksPerCard * kTreeMaxSlices + bank * kTreeMaxSlices + s]
-    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
+    static constexpr int kStqRingDepth = 4;
+    static constexpr int kStqRingMaxSteps = 8;
+    static constexpr int kStqRingMaxSlices = 4;
+    uint64_t stq_ring_seq_ = 0;
+    cudaEvent_t stq_gather_ev_ = nullptr;
+    std::vector<std::vector<cudaEvent_t>> stq_ring_evs_;   // [card][depth * max_slices * max_steps]
+    std::vector<std::shared_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); borrowed from DsModel cache when reusable
 };
 
 }  // namespace basalt::models::deepseek41

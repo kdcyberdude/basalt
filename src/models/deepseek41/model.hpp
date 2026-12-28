@@ -61,6 +61,7 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 class AttnBatch;
 class DsparkDrafter;
 class Prefill;
+class StqPeerPrefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 6;
@@ -155,6 +156,8 @@ public:
     std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
     std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
     int& shared_attn_batch_cap(int card) const { return shared_attn_batch_cap_[(size_t) card]; }
+    std::vector<std::shared_ptr<StqPeerPrefill>>& shared_stq_peers() const { return shared_stq_peers_; }
+    int& shared_stq_peers_cap() const { return shared_stq_peers_cap_; }
     void clear_shared_prefill() const;
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
@@ -272,6 +275,8 @@ private:
     mutable std::shared_ptr<Prefill> shared_prefill_;
     mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
     mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};
+    mutable std::vector<std::shared_ptr<StqPeerPrefill>> shared_stq_peers_;
+    mutable int shared_stq_peers_cap_ = 0;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;

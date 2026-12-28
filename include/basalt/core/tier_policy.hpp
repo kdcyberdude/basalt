@@ -708,6 +708,112 @@ inline int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::v
     return best;
 }
 
+/// Exact uniform-per-layer PeerSplit for variable-size (per-expert) packs: every peer card `c` holds `per[c]` slots
+/// across every layer `l` in `[0, n_layers)`, interleaved across cards by smooth weighted round robin (`card_bw`).
+/// Packs every card up to its exact 256-byte-aligned capacity (`room[c] - reserve[c] - read_past`), maximizing
+/// `sum(per[c]) <= min_l(n_expert - rank_offset[l])` while giving every card at least 1 slot per layer.
+inline PeerSplit compact_peer_split(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                    const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                                    const std::vector<uint64_t>& reserve, const std::vector<double>& card_bw,
+                                    int n_expert, uint64_t read_past = 64) {
+    PeerSplit empty;
+    const size_t nc = room.size();
+    const int nl = (int) ranked_bytes.size();
+    if (nc < 2 || nc != reserve.size() || nl <= 0 || n_expert <= 0) return empty;
+    std::vector<uint64_t> cap(nc, 0);
+    double sum_cap = 0.0;
+    for (size_t c = 0; c < nc; ++c) {
+        cap[c] = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+        if (cap[c] == 0) return empty;
+        sum_cap += (double) cap[c];
+    }
+    int max_h = n_expert;
+    for (int l = 0; l < nl; ++l) {
+        const int off = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+        const int avail = std::min(n_expert, (int) ranked_bytes[(size_t) l].size()) - off;
+        max_h = std::min(max_h, std::max(0, avail));
+    }
+    if (max_h < (int) nc) return empty;
+    auto eval = [&](const std::vector<int>& per, std::vector<uint64_t>& used_out) -> bool {
+        const PeerSplit sp = split_homes(per, card_bw);
+        const int h = sp.total();
+        if (h <= 0 || h > max_h) return false;
+        used_out.assign(nc, 0);
+        for (int l = 0; l < nl; ++l) {
+            const int off = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+            const auto& rb = ranked_bytes[(size_t) l];
+            for (int r = 0; r < h; ++r) {
+                const uint8_t c = sp.card[(size_t) r];
+                const uint64_t b = rb[(size_t) (off + r)];
+                used_out[c] += (b + 255) / 256 * 256;
+            }
+        }
+        for (size_t c = 0; c < nc; ++c)
+            if (used_out[c] > cap[c]) return false;
+        return true;
+    };
+    auto prop_per = [&](int H) {
+        std::vector<int> per(nc, 1);
+        int rem = H - (int) nc;
+        std::vector<double> frac(nc, 0.0);
+        for (size_t c = 0; c < nc; ++c) {
+            const double exact = (double) rem * ((double) cap[c] / sum_cap);
+            const int add = (int) std::floor(exact);
+            per[c] += add;
+            frac[c] = exact - (double) add;
+        }
+        int sum = 0;
+        for (int p : per) sum += p;
+        while (sum < H) {
+            size_t best = 0;
+            for (size_t c = 1; c < nc; ++c)
+                if (frac[c] > frac[best]) best = c;
+            ++per[best];
+            frac[best] = -1.0;
+            ++sum;
+        }
+        return per;
+    };
+    std::vector<int> best_per;
+    std::vector<uint64_t> best_used, tmp_used;
+    int lo = (int) nc, hi = max_h;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        std::vector<int> per = prop_per(mid);
+        if (eval(per, tmp_used)) {
+            best_per = std::move(per);
+            best_used = tmp_used;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (best_per.empty()) return empty;
+    int cur_sum = 0;
+    for (int p : best_per) cur_sum += p;
+    while (cur_sum < max_h) {
+        std::vector<size_t> order(nc);
+        for (size_t c = 0; c < nc; ++c) order[c] = c;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return (cap[a] - best_used[a]) > (cap[b] - best_used[b]);
+        });
+        bool added = false;
+        for (size_t c : order) {
+            std::vector<int> trial = best_per;
+            ++trial[c];
+            if (eval(trial, tmp_used)) {
+                best_per = std::move(trial);
+                best_used = tmp_used;
+                ++cur_sum;
+                added = true;
+                break;
+            }
+        }
+        if (!added) break;
+    }
+    return split_homes(best_per, card_bw);
+}
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same

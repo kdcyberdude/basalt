@@ -51,10 +51,21 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     } drain{stq_reads_};
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
-    // --gpu-mode peer / split: a long chunk hands the second card its own experts and/or a priced share of RAM or
-    // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
-    StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
+    // --gpu-mode peer / split: a long chunk hands peer card(s) their own experts (all peers in parallel when
+    // PeerSplit is active, or the layer's single peer card otherwise); under ~64 tokens the per-layer x-copy and
+    // return cost more than parallel products save.
+    const bool multi_peer = (T >= 64 && tier_ && tier_->peer_split().on() && stq_peers_.size() > 1);
+    StqPeerPrefill* sp = (!multi_peer && T >= 64) ? stq_peer_for(tl) : nullptr;
     if (sp && T > sp->max_tokens()) sp = nullptr;
+    const size_t n_mpeers = multi_peer ? stq_peers_.size() : 0;
+    std::vector<StqPeerPrefill*> msp(n_mpeers, nullptr);
+    bool any_mpeer = false;
+    for (size_t c = 0; c < n_mpeers; ++c) {
+        if (stq_peers_[c] && stq_peers_[c]->is_open() && T <= stq_peers_[c]->max_tokens()) {
+            msp[c] = stq_peers_[c].get();
+            any_mpeer = true;
+        }
+    }
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
     const int buf = il & 1;
@@ -83,8 +94,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         bool early = false;
         bool peer_on_main = false;
         bool from_ram = true;
+        int peer_card = -1;
     };
     std::vector<ActiveExp> res_small, other, peer_list, ram_list;
+    std::vector<std::vector<ActiveExp>> mpeer_lists(n_mpeers);
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
         if (by[(size_t) e].empty()) continue;
@@ -98,7 +111,31 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                   " blob size does not match STQ layout";
             return false;
         }
-        if (tier_) ae.src = tier_->locate(tl, e);
+        if (tier_) {
+            ae.src = tier_->locate(tl, e);
+            if (ae.src.peer) ae.peer_card = tier_->home_card(tl, e);
+        }
+        if (any_mpeer) {
+            if (ae.src.peer && ae.peer_card >= 0 && (size_t) ae.peer_card < n_mpeers && msp[(size_t) ae.peer_card]) {
+                // In fp16_x_only mode a peer has no FP32 d_x_ for fused small-row kernels; stage those on main.
+                if (msp[(size_t) ae.peer_card]->fp16_x_only() && ae.ne <= kStqFusedRows) {
+                    other.push_back(ae);
+                } else {
+                    mpeer_lists[(size_t) ae.peer_card].push_back(ae);
+                }
+                continue;
+            }
+            if (!ae.src.dev && !ae.src.peer && ae.src.pinned && (ae.ne > kStqFusedRows || (x_f16_ != nullptr && T >= 512))) {
+                ram_list.push_back(ae);
+                continue;
+            }
+            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows) {
+                res_small.push_back(ae);
+                continue;
+            }
+            other.push_back(ae);
+            continue;
+        }
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
                 peer_list.push_back(ae);
@@ -222,8 +259,151 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    // Distribute pinned RAM experts (> kStqFusedRows) across GPU 0 and fast x16 peers so RAM H2D runs across
+    // multiple independent PCIe x16 links in parallel instead of bottlenecking on GPU 0's single link.
+    std::vector<uint8_t> mpeer_fast(n_mpeers, 0);
+    if (any_mpeer) {
+        const auto& cr = tier_->card_share_rates();
+        const double link0 = !cr.empty() ? cr[0].link0 : 0.0;
+        for (size_t c = 0; c < n_mpeers; ++c) {
+            if (!msp[c]) continue;
+            mpeer_fast[c] = (c >= cr.size() || link0 <= 0.0 || cr[c].link1 >= 0.70 * link0) ? 1 : 0;
+        }
+        if (!ram_list.empty()) {
+            // Collect fast x16 peers eligible for parallel RAM H2D offload: spreading RAM experts across M
+            // independent PCIe x16 links gives up to M× H2D bandwidth (~123 GB/s DDR5) AND keeps GPU 0's single
+            // PCIe x16 link completely clear for x-broadcast and reduced-output gather.
+            std::vector<size_t> fast_ids;
+            for (size_t c = 0; c < n_mpeers; ++c)
+                if (mpeer_fast[c]) fast_ids.push_back(c);
+            if (!fast_ids.empty()) {
+                std::sort(ram_list.begin(), ram_list.end(),
+                          [](const ActiveExp& a, const ActiveExp& b) { return a.ebytes > b.ebytes; });
+                // For T >= 512 keep GPU 0 H2D at 0 so GPU 0's single PCIe x16 link stays 100% uncontended for
+                // x-broadcast and serialized reduced-output gather. Spread RAM experts evenly across all fast x16
+                // peers (so no single peer's PCIe link gets overloaded during broadcast).
+                const uint64_t main_cap_bytes = (T >= 512 && fast_ids.size() >= 2) ? 0 : (128ull << 20);
+                uint64_t main_ram_bytes = 0;
+                std::vector<uint64_t> peer_ram_bytes(n_mpeers, 0);
+                for (const ActiveExp& ae : ram_list) {
+                    int best_c = -1;
+                    uint64_t best_sc = (main_ram_bytes < main_cap_bytes) ? main_ram_bytes : UINT64_MAX;
+                    for (size_t c : fast_ids) {
+                        if (peer_ram_bytes[c] < best_sc) {
+                            best_sc = peer_ram_bytes[c];
+                            best_c = (int) c;
+                        }
+                    }
+                    if (best_c >= 0) {
+                        mpeer_lists[(size_t) best_c].push_back(ae);
+                        peer_ram_bytes[(size_t) best_c] += ae.ebytes;
+                    } else {
+                        other.push_back(ae);
+                        main_ram_bytes += ae.ebytes;
+                    }
+                }
+            } else {
+                other.insert(other.end(), ram_list.begin(), ram_list.end());
+            }
+            ram_list.clear();
+        }
+        // For slow (e.g. PCIe x8) peers, compare the total x8 link bytes of running remotely (x_f16 RX + rows TX)
+        // against pulling their active blobs directly onto idle GPU 0 (blob TX only, zero x_f16 RX, zero gather
+        // contention). Pull the slow peer's active list to GPU 0 whenever pulling moves fewer (or ~equal) bytes.
+        if (x_f16_ != nullptr && T >= 1024) {
+            const uint64_t x_f16_b = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
+            for (size_t c = 0; c < n_mpeers; ++c) {
+                if (!msp[c] || mpeer_fast[c] || mpeer_lists[c].empty()) continue;
+                uint64_t blob_b = 0, rows_b = 0;
+                for (const ActiveExp& ae : mpeer_lists[c]) {
+                    blob_b += ae.ebytes;
+                    rows_b += (uint64_t) ae.ne * (uint64_t) n * sizeof(float);
+                }
+                const uint64_t remote_b = x_f16_b + std::min<uint64_t>(rows_b, (uint64_t) T * (uint64_t) n * sizeof(float) * 2);
+                if (blob_b * 100 <= remote_b * 135) {
+                    other.insert(other.end(), mpeer_lists[c].begin(), mpeer_lists[c].end());
+                    mpeer_lists[c].clear();
+                }
+            }
+        }
+        // For medium chunks (256 <= T < 512), pull tiny fused experts out of peers only when unlocking FP16 x saves
+        // more P2P bytes than copying those few tiny blobs; for T >= 512, FP16 broadcast saves hundreds of MB across
+        // all 6 peers so peers keep their local experts and run the exact same FP16 dequant+GEMM path as ne > 24.
+        if (x_f16_ != nullptr && T >= 256 && T < 512) {
+            uint64_t fused_bytes = 0;
+            size_t n_active = 0;
+            for (size_t c = 0; c < n_mpeers; ++c) {
+                if (mpeer_lists[c].empty()) continue;
+                ++n_active;
+                for (const ActiveExp& ae : mpeer_lists[c])
+                    if (ae.ne <= kStqFusedRows) fused_bytes += ae.ebytes;
+            }
+            const uint64_t x_f16_saved = (uint64_t) T * (uint64_t) n * sizeof(uint16_t) * (uint64_t) std::max<size_t>(1, n_active);
+            if (fused_bytes > 0 && fused_bytes * 2 < x_f16_saved) {
+                for (size_t c = 0; c < n_mpeers; ++c) {
+                    size_t widx = 0;
+                    for (size_t i = 0; i < mpeer_lists[c].size(); ++i) {
+                        if (mpeer_lists[c][i].ne <= kStqFusedRows) {
+                            other.push_back(mpeer_lists[c][i]);
+                        } else {
+                            mpeer_lists[c][widx++] = mpeer_lists[c][i];
+                        }
+                    }
+                    mpeer_lists[c].resize(widx);
+                }
+            }
+        }
+    }
     assign_rows(res_small);
     assign_rows(other);
+    std::vector<int64_t> mpeer_pos(n_mpeers, 0);
+    std::vector<std::vector<int32_t>> mpeer_tok(n_mpeers), mpeer_pair(n_mpeers);
+    std::vector<uint8_t> mpeer_in_ring(n_mpeers, 0);
+    std::vector<size_t> active_mpeers, ring_mpeers;
+    bool mpeer_ring_reduce = false;
+    if (any_mpeer) {
+        int64_t ring_rows = 0;
+        // Place fast x16 peers first so 2-hop broadcast roots are always fast x16 links, never x8 leaves.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t c = 0; c < n_mpeers; ++c) {
+                if (mpeer_lists[c].empty()) continue;
+                const bool is_fast = mpeer_fast[c] != 0;
+                if ((pass == 0) != is_fast) continue;
+                active_mpeers.push_back(c);
+                if (is_fast && msp[c]->has_reduce()) {
+                    ring_mpeers.push_back(c);
+                    for (const ActiveExp& ae : mpeer_lists[c]) ring_rows += ae.ne;
+                }
+            }
+        }
+        const int64_t rows_cap = (int64_t) cap_ * (int64_t) K;
+        // Use pipelined ring reduce-scatter across fast x16 peers whenever their combined rows exceed T and fit in
+        // `rows_` (`cap_ * K`); slow x8 peers stream their few rows directly to `rows_` overlapped with compute so
+        // they never bottleneck the ring.
+        mpeer_ring_reduce = unique_tok && ring_mpeers.size() >= 2 && ring_rows > T && (tok_n + T <= rows_cap);
+        if (mpeer_ring_reduce) {
+            for (size_t c : ring_mpeers) {
+                mpeer_in_ring[c] = 1;
+                int64_t rows_c = 0;
+                for (const ActiveExp& ae : mpeer_lists[c]) rows_c += ae.ne;
+                mpeer_tok[c].reserve((size_t) rows_c);
+                mpeer_pair[c].reserve((size_t) rows_c);
+                for (ActiveExp& ae : mpeer_lists[c]) {
+                    ae.pos = (int64_t) mpeer_tok[c].size();
+                    for (int32_t p : by[(size_t) ae.e]) {
+                        map_h[(size_t) p] = -1;
+                        mpeer_tok[c].push_back(p / K);
+                        mpeer_pair[c].push_back(p);
+                    }
+                }
+            }
+        }
+        for (size_t c : active_mpeers) {
+            if (mpeer_in_ring[c]) continue;
+            mpeer_pos[c] = tok_n;
+            assign_rows(mpeer_lists[c]);
+        }
+    }
     int64_t peer_rows = 0;
     for (const ActiveExp& ae : peer_list) peer_rows += ae.ne;
     const bool reduce_out = (use_reduce && !peer_list.empty() && peer_rows > T);
@@ -309,11 +489,228 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const float limit = g_.clamp_exp[(size_t) il];
     auto* const x_f16 = (uint16_t*) xq1_;
     auto* const h_f16 = (uint16_t*) xq2_;
-    if (x_f16_ && !x_pre_staged && (!other.empty() || !peer_list.empty()))
+    bool any_mpeer_work = false;
+    for (size_t c = 0; c < n_mpeers; ++c)
+        if (!mpeer_lists[c].empty()) any_mpeer_work = true;
+    if (x_f16_ && !x_pre_staged && (!other.empty() || !peer_list.empty() || any_mpeer_work))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
-    // The second card starts on its experts before the main card's phases queue, so its copies and products run
-    // beside them; when x_f16_ was pre-staged before shared(), pass x_f16_ev_ so the peer starts during shared().
+    // The second card(s) start on their experts before the main card's phases queue, so their copies and products run
+    // beside them; when x_f16_ was pre-staged before shared(), pass x_f16_ev_ so peers start during shared().
+    struct MultiPeerGuard {
+        std::vector<StqPeerPrefill*> armed;
+        std::vector<uint8_t> in_ring;
+        void* stream = nullptr;
+        ~MultiPeerGuard() {
+            std::string ignored;
+            for (size_t i = 0; i < armed.size(); ++i)
+                if (armed[i]) (void) armed[i]->join(in_ring[i] ? nullptr : stream, ignored);
+            armed.clear();
+        }
+    } mpj;
+    mpj.stream = st;
+    float* const mpeer_acc_dev = mpeer_ring_reduce ? (rows_ + (size_t) tok_n * (size_t) n) : nullptr;
+    int ring_S = 1, ring_M = 0, ring_steps = 0;
+    size_t ring_depth_off = 0;
+    if (any_mpeer_work) {
+        // NEVER force FP16 activations when peers have small fused experts (ne <= kStqFusedRows), as that disables
+        // queue_fused and forces 70.8 MiB FP16 dequantization per tiny expert!
+        bool any_peer_f16_only = false;
+        bool any_peer_fused = false;
+        for (size_t c : active_mpeers) {
+            if (msp[c]->fp16_x_only()) any_peer_f16_only = true;
+            for (const ActiveExp& ae : mpeer_lists[c])
+                if (ae.ne <= kStqFusedRows) any_peer_fused = true;
+        }
+        const bool use_f16_bcast = (x_f16_ != nullptr) && (any_peer_f16_only || !any_peer_fused || T >= 512);
+        const bool use_2hop = active_mpeers.size() >= 3 && (use_f16_bcast || !any_peer_f16_only);
+        if (use_2hop) {
+            // Contention-free broadcast tree: if a slow x8 leaf is present at active_mpeers[5], launch it at Hop 1
+            // alongside p[0] (absorbing ~13 GB/s of GPU 0 TX while p[0] takes the rest) so the x8 leaf finishes
+            // streaming its output rows BEFORE fast peers begin their S=4 serialized gather into GPU 0!
+            auto stage_one = [&](size_t idx, StqPeerPrefill* src_p, void* order_ev) -> bool {
+                const size_t c = active_mpeers[idx];
+                const bool need_w = mpeer_in_ring[c] != 0;
+                return msp[c]->stage_x_from(x, x_f16_, use_f16_bcast, T, st,
+                                            x_pre_staged ? (void*) x_f16_ev_ : nullptr, src_p, err,
+                                            need_w ? w : nullptr, need_w ? T * K : 0, order_ev);
+            };
+            const bool early_slow_leaf = (active_mpeers.size() == 6 && !mpeer_fast[active_mpeers[5]]);
+            if (early_slow_leaf) {
+                if (!stage_one(0, nullptr, nullptr) ||
+                    !stage_one(5, nullptr, nullptr) ||
+                    !stage_one(1, msp[active_mpeers[0]], msp[active_mpeers[0]]->x_on_peer_ev()) ||
+                    !stage_one(2, nullptr, msp[active_mpeers[5]]->x_on_peer_ev()) ||
+                    !stage_one(3, msp[active_mpeers[0]], msp[active_mpeers[1]]->x_on_peer_ev()) ||
+                    !stage_one(4, msp[active_mpeers[1]], msp[active_mpeers[1]]->x_on_peer_ev()))
+                    return false;
+            } else {
+                for (size_t idx = 0; idx < active_mpeers.size(); ++idx) {
+                    StqPeerPrefill* src_p = nullptr;
+                    void* order_ev = nullptr;
+                    if (idx == 0) {
+                        src_p = nullptr;
+                        order_ev = nullptr;
+                    } else if (idx == 1) {
+                        src_p = nullptr;
+                        order_ev = msp[active_mpeers[0]]->x_on_peer_ev();
+                    } else if (idx == 2) {
+                        src_p = msp[active_mpeers[0]];
+                        order_ev = msp[active_mpeers[0]]->x_on_peer_ev();
+                    } else if (idx == 3) {
+                        src_p = msp[active_mpeers[0]];
+                        order_ev = msp[active_mpeers[2]]->x_on_peer_ev();
+                    } else if (idx == 4) {
+                        src_p = msp[active_mpeers[1]];
+                        order_ev = msp[active_mpeers[1]]->x_on_peer_ev();
+                    } else {
+                        src_p = msp[active_mpeers[(idx - 1) / 2]];
+                        order_ev = msp[active_mpeers[idx - 2]]->x_on_peer_ev();
+                    }
+                    if (!stage_one(idx, src_p, order_ev)) return false;
+                }
+            }
+        }
+        for (size_t idx = 0; idx < active_mpeers.size(); ++idx) {
+            const size_t c = active_mpeers[idx];
+            const bool red_c = mpeer_in_ring[c] != 0;
+            std::vector<StqPeerPrefill::Expert> peer_ex;
+            peer_ex.reserve(mpeer_lists[c].size());
+            for (const ActiveExp& ae : mpeer_lists[c]) {
+                StqPeerPrefill::Expert pe;
+                if (ae.src.peer) {
+                    pe.blob = ae.src.peer;
+                    pe.on_peer = true;
+                } else {
+                    pe.blob = ae.src.pinned;
+                    pe.on_peer = false;
+                }
+                pe.L = ae.L;
+                pe.ebytes = ae.ebytes;
+                pe.tok = red_c ? (mpeer_tok[c].data() + ae.pos) : (tok_h + ae.pos);
+                pe.pair = red_c ? (mpeer_pair[c].data() + ae.pos) : nullptr;
+                pe.n = (int) ae.ne;
+                pe.out_off = red_c ? 0 : (ae.pos - mpeer_pos[c]);
+                peer_ex.push_back(pe);
+            }
+            float* dst_c = red_c ? mpeer_acc_dev : (rows_ + (size_t) mpeer_pos[c] * (size_t) n);
+            if (!msp[c]->run(x, T, limit, peer_ex, dst_c, st, err, x_f16_,
+                             red_c ? w : nullptr, red_c ? T * K : 0,
+                             x_pre_staged ? (void*) x_f16_ev_ : nullptr, use_2hop, use_f16_bcast, red_c))
+                return false;
+            mpj.armed.push_back(msp[c]);
+            mpj.in_ring.push_back(red_c ? 1 : 0);
+        }
+        // Queue ONLY the peer-to-peer DMA ring reduce-scatter on peer `out_stream`s RIGHT NOW (before GPU 0 runs
+        // Phase 1 & Phase 2!) so peer compute + P2P ring reduction overlap 100% with GPU 0 Phase 1 & Phase 2.
+        // The serialized gather onto GPU 0's `copy_` stream is queued right AFTER Phase 2 so any Phase 2 `copy_`
+        // blob transfers (e.g. pulled slow-peer blobs) run immediately at t=1.5 ms without waiting behind the ring!
+        if (mpeer_ring_reduce && ring_mpeers.size() >= 2) {
+            for (size_t i = 0; i < mpj.armed.size(); ++i) {
+                if (!mpj.armed[i] || !mpj.in_ring[i]) continue;
+                if (!mpj.armed[i]->join(nullptr, err)) return false;
+                mpj.armed[i] = nullptr;   // worker queuing complete; ring owns stream synchronization now
+            }
+            const int M = (int) ring_mpeers.size();
+            const int steps = M - 1;
+            int64_t min_recv_rows = INT64_MAX;
+            for (int v = 0; v < M; ++v) {
+                const int64_t re = msp[ring_mpeers[(size_t) v]]->recv_buf_elems();
+                min_recv_rows = std::min<int64_t>(min_recv_rows, re / (int64_t) n);
+            }
+            int S = (T >= 4096) ? 4 : ((T >= 2048) ? 2 : 1);
+            if (min_recv_rows > 0) {
+                const int need_s = (int) ((T + (int64_t) M * min_recv_rows - 1) / ((int64_t) M * min_recv_rows));
+                S = std::max(S, need_s);
+            }
+            S = std::min(S, kStqRingMaxSlices);
+            if (steps > kStqRingMaxSteps) {
+                err = "deepseek41: STQ ring peer count exceeds event ring capacity";
+                return false;
+            }
+            if (stq_ring_evs_.size() < n_mpeers) stq_ring_evs_.resize(n_mpeers);
+            const size_t per_card = (size_t) kStqRingDepth * (size_t) kStqRingMaxSlices * (size_t) kStqRingMaxSteps;
+            for (int v = 0; v < M; ++v) {
+                const size_t cid = ring_mpeers[(size_t) v];
+                if (stq_ring_evs_[cid].size() < per_card) {
+                    core::OnDevice od(msp[cid]->peer_device());
+                    const size_t old = stq_ring_evs_[cid].size();
+                    stq_ring_evs_[cid].resize(per_card, nullptr);
+                    for (size_t k = old; k < per_card; ++k) {
+                        if (cudaEventCreateWithFlags(&stq_ring_evs_[cid][k], cudaEventDisableTiming) != cudaSuccess) {
+                            err = "deepseek41: STQ ring event create failed";
+                            return false;
+                        }
+                    }
+                }
+            }
+            const size_t depth_off =
+                (size_t) (stq_ring_seq_++ % (uint64_t) kStqRingDepth) * (size_t) kStqRingMaxSlices * (size_t) kStqRingMaxSteps;
+            ring_S = S;
+            ring_M = M;
+            ring_steps = steps;
+            ring_depth_off = depth_off;
+            auto ev_at = [&](int v, int step, int s) -> cudaEvent_t {
+                return stq_ring_evs_[ring_mpeers[(size_t) v]]
+                                    [depth_off + (size_t) s * (size_t) kStqRingMaxSteps + (size_t) step];
+            };
+            auto seg_bounds = [&](int s, int c_idx, int64_t& off, int64_t& len) {
+                const int idx = s * M + c_idx;
+                const int total_segs = S * M;
+                const int t0 = (int) (((int64_t) T * idx) / total_segs);
+                const int t1 = (int) (((int64_t) T * (idx + 1)) / total_segs);
+                off = (int64_t) t0 * (int64_t) n;
+                len = (int64_t) (t1 - t0) * (int64_t) n;
+            };
+            for (int s = 0; s < S; ++s) {
+                for (int step = 0; step < steps; ++step) {
+                    for (int v = 0; v < M; ++v) {
+                        const int u = (v + M - 1) % M;
+                        const int chunk = (v + M - 1 - step) % M;
+                        int64_t off = 0, len = 0;
+                        seg_bounds(s, chunk, off, len);
+                        StqPeerPrefill* pv = msp[ring_mpeers[(size_t) v]];
+                        StqPeerPrefill* pu = msp[ring_mpeers[(size_t) u]];
+                        cudaStream_t sv = (cudaStream_t) pv->out_stream();
+                        cudaEvent_t w_ev = (step == 0) ? (cudaEvent_t) pu->acc_ready_ev() : ev_at(u, step - 1, s);
+                        cudaEvent_t r_ev = ev_at(v, step, s);
+                        core::OnDevice od(pv->peer_device());
+                        if (step == 0 && s == 0 &&
+                            cudaStreamWaitEvent(sv, (cudaEvent_t) pv->acc_ready_ev(), 0) != cudaSuccess) {
+                            err = "deepseek41: STQ ring self wait failed";
+                            return false;
+                        }
+                        if (cudaStreamWaitEvent(sv, w_ev, 0) != cudaSuccess) {
+                            err = "deepseek41: STQ ring peer wait failed";
+                            return false;
+                        }
+                        if (len > 0) {
+                            if (pv->recv_buf() && len <= pv->recv_buf_elems()) {
+                                if (cudaMemcpyPeerAsync(pv->recv_buf(), pv->peer_device(), pu->acc_dev() + off,
+                                                        pu->peer_device(), (size_t) len * sizeof(float), sv) !=
+                                    cudaSuccess) {
+                                    err = "deepseek41: STQ ring DMA recv failed";
+                                    return false;
+                                }
+                                kernels::add_inplace_vec4(pv->acc_dev() + off, pv->recv_buf(), len, sv);
+                            } else {
+                                kernels::add_inplace_vec4(pv->acc_dev() + off, pu->acc_dev() + off, len, sv);
+                            }
+                        }
+                        if (cudaEventRecord(r_ev, sv) != cudaSuccess) {
+                            err = "deepseek41: STQ ring record failed";
+                            return false;
+                        }
+                    }
+                }
+            }
+            for (int v = 0; v < M; ++v) {
+                StqPeerPrefill* pv = msp[ring_mpeers[(size_t) v]];
+                core::OnDevice od(pv->peer_device());
+                (void) cudaStreamQuery((cudaStream_t) pv->out_stream());
+            }
+        }
+    }
     StqPeerGuard pj;
     float* const peer_acc_dev = reduce_out ? (rows_ + (size_t) peer_pos * (size_t) n) : nullptr;
     if (sp && !peer_list.empty()) {
@@ -458,11 +855,19 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {
                 cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-            } else if (src.peer && tier_ && tier_->peer_for(tl)) {
+            } else if (src.peer && tier_) {
+                const int hc = ae.peer_card >= 0 ? ae.peer_card : tier_->home_card(tl, e);
+                const int peer_dev = (hc >= 0 && (size_t) hc < tier_->peers().size())
+                                         ? tier_->peers()[(size_t) hc]->device()
+                                         : (tier_->peer_for(tl) ? tier_->peer_for(tl)->device() : -1);
+                if (peer_dev < 0) {
+                    err = "deepseek41: peer copy of an STQ expert blob has no owner card";
+                    return false;
+                }
                 int main_dev = 0;
                 cudaGetDevice(&main_dev);
                 const cudaError_t pe =
-                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
+                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, peer_dev, (size_t) ebytes, copy_);
                 if (pe != cudaSuccess) {
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
@@ -550,12 +955,74 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         if (!sp->join(st, err)) return false;
         pj.disarm();
     }
+    if (!mpj.armed.empty()) {
+        // Join all non-ring peers (e.g. x8 peer streaming rows directly to GPU 0).
+        for (size_t i = 0; i < mpj.armed.size(); ++i) {
+            if (!mpj.armed[i]) continue;
+            if (!mpj.armed[i]->join(mpj.in_ring[i] ? nullptr : (void*) st, err)) return false;
+        }
+        if (mpeer_ring_reduce && ring_mpeers.size() >= 2 && ring_M >= 2) {
+            auto ev_at = [&](int v, int step, int s) -> cudaEvent_t {
+                return stq_ring_evs_[ring_mpeers[(size_t) v]]
+                                    [ring_depth_off + (size_t) s * (size_t) kStqRingMaxSteps + (size_t) step];
+            };
+            auto seg_bounds = [&](int s, int c_idx, int64_t& off, int64_t& len) {
+                const int idx = s * ring_M + c_idx;
+                const int total_segs = ring_S * ring_M;
+                const int t0 = (int) (((int64_t) T * idx) / total_segs);
+                const int t1 = (int) (((int64_t) T * (idx + 1)) / total_segs);
+                off = (int64_t) t0 * (int64_t) n;
+                len = (int64_t) (t1 - t0) * (int64_t) n;
+            };
+            for (int s = 0; s < ring_S; ++s) {
+                for (int v = 0; v < ring_M; ++v) {
+                    const int c_fin = (v + 1) % ring_M;
+                    int64_t off = 0, len = 0;
+                    seg_bounds(s, c_fin, off, len);
+                    StqPeerPrefill* pv = msp[ring_mpeers[(size_t) v]];
+                    if (cudaStreamWaitEvent(copy_, ev_at(v, ring_steps - 1, s), 0) != cudaSuccess) {
+                        err = "deepseek41: STQ ring gather wait failed";
+                        return false;
+                    }
+                    if (len > 0 && cudaMemcpyPeerAsync(mpeer_acc_dev + off, device_, pv->acc_dev() + off,
+                                                       pv->peer_device(), (size_t) len * sizeof(float), copy_) != cudaSuccess) {
+                        err = "deepseek41: STQ ring gather failed";
+                        return false;
+                    }
+                }
+            }
+            if (cudaEventRecord(stq_gather_ev_, copy_) != cudaSuccess) {
+                err = "deepseek41: STQ ring gather event record failed";
+                return false;
+            }
+            for (int v = 0; v < ring_M; ++v) {
+                const int succ = (v + 1) % ring_M;
+                StqPeerPrefill* pv = msp[ring_mpeers[(size_t) v]];
+                cudaStream_t sv = (cudaStream_t) pv->out_stream();
+                core::OnDevice od(pv->peer_device());
+                if (cudaStreamWaitEvent(sv, ev_at(succ, ring_steps - 1, ring_S - 1), 0) != cudaSuccess ||
+                    cudaStreamWaitEvent(sv, stq_gather_ev_, 0) != cudaSuccess ||
+                    cudaEventRecord((cudaEvent_t) pv->out1_free_ev(), sv) != cudaSuccess ||
+                    cudaEventRecord((cudaEvent_t) pv->acc_free_ev(), sv) != cudaSuccess) {
+                    err = "deepseek41: STQ ring release failed";
+                    return false;
+                }
+                (void) cudaStreamQuery(sv);
+            }
+            if (cudaStreamWaitEvent(st, stq_gather_ev_, 0) != cudaSuccess) {
+                err = "deepseek41: STQ ring main wait failed";
+                return false;
+            }
+        }
+        mpj.armed.clear();
+        mpj.in_ring.clear();
+    }
     cudaEventRecord(h_done_[buf], st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         cudaStreamSynchronize(copy_);
         cudaStreamSynchronize(dq_st_);
     }
-    weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
+    weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, mpeer_ring_reduce ? mpeer_acc_dev : peer_acc_dev);
     return true;
 }
 

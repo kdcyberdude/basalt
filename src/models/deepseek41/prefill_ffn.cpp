@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/core/card_link.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -14,8 +15,19 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     }
     tree_ev_.clear();
     tree_ev_dev_.clear();
-    for (auto& p : stq_peers_)
-        if (p) p->close();
+    for (size_t c = 0; c < stq_ring_evs_.size(); ++c) {
+        if (c < stq_peers_.size() && stq_peers_[c] && stq_peers_[c]->is_open()) {
+            core::OnDevice od(stq_peers_[c]->peer_device());
+            for (cudaEvent_t ev : stq_ring_evs_[c])
+                if (ev) cudaEventDestroy(ev);
+        }
+    }
+    stq_ring_evs_.clear();
+    // Only close non-cached StqPeerPrefill instances; cached ones remain warm in DsModel across prompts.
+    for (auto& p : stq_peers_) {
+        if (p && p.use_count() == 1) p->close();
+    }
+    stq_peers_.clear();
     (void) stop_prefetch();
     if (copy_) cudaStreamSynchronize(copy_);
     for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
@@ -46,6 +58,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
     if (cpu_hrows_done_ev_) cudaEventDestroy(cpu_hrows_done_ev_);
+    if (stq_gather_ev_) cudaEventDestroy(stq_gather_ev_);
     if (ring_free_) cudaEventDestroy(ring_free_);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
@@ -150,6 +163,7 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&xq_ev_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&stq_gather_ev_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ring_free_, cudaEventDisableTiming) == cudaSuccess;
     file_ready_ = std::vector<core::FileReads::ReadState>((size_t) g_.n_expert);
     if (!ok) {
@@ -193,38 +207,84 @@ bool PrefillFfnImpl::init(std::string& err) {
     // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
     // untouched; a card whose buffers do not fit falls back to the main card staging its experts.
     if (has_stq_ && tier_ && tier_->peer()) {
-        uint64_t max_blob = 0;
-        for (const ExpertLayer& e : m_.pack().experts) {
-            if (!layer_is_exl3(e)) continue;
-            for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
+        auto& cached = m_.shared_stq_peers();
+        int& cached_cap = m_.shared_stq_peers_cap();
+        const size_t n_peers = tier_->peers().size();
+        bool can_reuse = (cached.size() == n_peers && cached_cap >= cap_);
+        if (can_reuse) {
+            for (size_t c = 0; c < n_peers; ++c) {
+                if (cached[c] && cached[c].use_count() != 1) {
+                    can_reuse = false;
+                    break;
+                }
+            }
         }
-        stq_peers_.resize(tier_->peers().size());
-        for (size_t c = 0; c < tier_->peers().size(); ++c) {
-            StqPeerPrefill::Dims dims;
-            dims.main_device = device_;
-            dims.peer_device = tier_->peers()[c]->device();
-            dims.n_embd = g_.n_embd;
-            dims.n_ff = g_.n_ff_exp;
-            dims.max_tokens = cap_;
-            dims.max_rows = (int64_t) cap_ * g_.n_used;
-            dims.max_blob_bytes = max_blob;
-            dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
-            dims.enable_reduce = (tier_->peer_homes() == 0);
-            dims.allow_fp16_x = (x_f16_ != nullptr);
-            auto sp = std::make_unique<StqPeerPrefill>();
-            std::string pe;
-            if (!sp->open(dims, pe)) {
-                basalt::log::warn("basalt deepseek41",
-                                  "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
-                                  dims.peer_device, pe.c_str());
-                continue;
+        if (can_reuse) {
+            stq_peers_ = cached;
+        } else {
+            // Release any undersized idle cached peers before opening larger buffers on peer cards.
+            bool cached_idle = true;
+            for (const auto& p : cached)
+                if (p && p.use_count() != 1) cached_idle = false;
+            if (cached_idle && !cached.empty()) {
+                for (auto& p : cached)
+                    if (p) p->close();
+                cached.clear();
+                cached_cap = 0;
             }
-            if (sp->fp16_x_only()) {
-                basalt::log::info("basalt deepseek41",
-                                  "peer STQ prefill on card %d opened in FP16-activation mode (tight peer VRAM)",
-                                  dims.peer_device);
+            uint64_t max_blob = 0;
+            for (const ExpertLayer& e : m_.pack().experts) {
+                if (!layer_is_exl3(e)) continue;
+                for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
             }
-            stq_peers_[c] = std::move(sp);
+            const int open_cap = std::max(cap_, prefillp::kHomeChunk);
+            stq_peers_.resize(n_peers);
+            int actual_cap = open_cap;
+            for (size_t c = 0; c < n_peers; ++c) {
+                StqPeerPrefill::Dims dims;
+                dims.main_device = device_;
+                dims.peer_device = tier_->peers()[c]->device();
+                dims.n_embd = g_.n_embd;
+                dims.n_ff = g_.n_ff_exp;
+                dims.max_tokens = open_cap;
+                dims.max_rows = (int64_t) open_cap * g_.n_used;
+                dims.max_blob_bytes = max_blob;
+                dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
+                dims.enable_reduce = (tier_->peer_homes() == 0) || (tier_->peer_split().on() && n_peers > 1);
+                dims.allow_fp16_x = (x_f16_ != nullptr);
+                auto sp = std::make_shared<StqPeerPrefill>();
+                std::string pe;
+                if (!sp->open(dims, pe) && open_cap > cap_) {
+                    dims.max_tokens = cap_;
+                    dims.max_rows = (int64_t) cap_ * g_.n_used;
+                    pe.clear();
+                    if (sp->open(dims, pe)) actual_cap = std::min(actual_cap, cap_);
+                }
+                if (!sp->is_open()) {
+                    basalt::log::warn("basalt deepseek41",
+                                      "peer STQ prefill unavailable on card %d (%s): the main card stages those experts",
+                                      dims.peer_device, pe.c_str());
+                    continue;
+                }
+                if (sp->fp16_x_only()) {
+                    basalt::log::info("basalt deepseek41",
+                                      "peer STQ prefill on card %d opened in FP16-activation mode (tight peer VRAM)",
+                                      dims.peer_device);
+                }
+                stq_peers_[c] = std::move(sp);
+            }
+            // Enable peer-to-peer DMA between every pair of opened STQ peer cards for binary broadcast and ring reduce.
+            for (size_t i = 0; i < stq_peers_.size(); ++i) {
+                if (!stq_peers_[i] || !stq_peers_[i]->is_open()) continue;
+                for (size_t j = 0; j < stq_peers_.size(); ++j) {
+                    if (i == j || !stq_peers_[j] || !stq_peers_[j]->is_open()) continue;
+                    (void) core::enable_peer_access_pair(stq_peers_[i]->peer_device(), stq_peers_[j]->peer_device());
+                }
+            }
+            if (cached.empty()) {
+                cached = stq_peers_;
+                cached_cap = actual_cap;
+            }
         }
     }
     return true;
@@ -238,6 +298,12 @@ void PrefillFfnImpl::detach() {
         stq_reads_.wait(ignored);
     }
     primed_.clear();
+    for (auto& p : stq_peers_) {
+        if (p && p->is_open() && p->out_stream()) {
+            core::OnDevice od(p->peer_device());
+            cudaStreamSynchronize((cudaStream_t) p->out_stream());
+        }
+    }
     if (copy_) cudaStreamSynchronize(copy_);
     for (auto ev : file_free_)
         if (ev) cudaEventSynchronize(ev);
@@ -321,7 +387,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
-        stq_peer_for(il - tier_lo_) != nullptr) {
+        has_any_stq_peer(il - tier_lo_)) {
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;

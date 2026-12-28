@@ -28,6 +28,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/prefill.hpp"
+#include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -127,6 +128,10 @@ void DsModel::clear_shared_prefill() const {
 
 DsModel::~DsModel() {
     clear_shared_prefill();
+    for (auto& p : shared_stq_peers_)
+        if (p) p->close();
+    shared_stq_peers_.clear();
+    shared_stq_peers_cap_ = 0;
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);

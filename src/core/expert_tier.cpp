@@ -113,8 +113,45 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
         : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
 }
 
+core::policy::PeerSplit ExpertTier::peer_compact_split(OpenProbe& p, const std::vector<int>& rank_offset) const {
+    if (!p.any_per_expert || !s_.peer_split || peers_.size() < 2) return {};
+    if (p.ranked_bytes.empty()) {
+        p.ranked_bytes.resize((size_t) n_layers_);
+        for (int l = 0; l < n_layers_; ++l) {
+            p.ranked_bytes[(size_t) l].resize((size_t) n_expert_);
+            for (int r = 0; r < n_expert_; ++r) p.ranked_bytes[(size_t) l][(size_t) r] = blob_bytes_at(l, ranked(l, r));
+        }
+    }
+    std::vector<uint64_t> eff_room = peer_init_room_;
+    if (!s_.gpus.given.empty() && eff_room.size() > 1) {
+        const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
+        if (sh.size() == eff_room.size()) {
+            uint64_t all = 0;
+            for (uint64_t r : eff_room) all += r;
+            for (size_t c = 0; c < eff_room.size(); ++c)
+                eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
+        }
+    }
+    const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
+    std::vector<uint64_t> base_res(eff_room.size(), 0);
+    std::vector<uint64_t> fetch_res(eff_room.size(), 0);
+    for (size_t c = 0; c < eff_room.size(); ++c) {
+        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
+        fetch_res[c] = base_res[c] + fetch_need;
+    }
+    core::policy::PeerSplit sp =
+        core::policy::compact_peer_split(p.ranked_bytes, rank_offset, eff_room, fetch_res, peer_bw_, n_expert_);
+    if (!sp.on())
+        sp = core::policy::compact_peer_split(p.ranked_bytes, rank_offset, eff_room, base_res, peer_bw_, n_expert_);
+    return sp;
+}
+
 int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const {
     if (!p.any_per_expert || peers_.empty()) return 0;
+    if (s_.peer_split && peers_.size() > 1) {
+        const core::policy::PeerSplit sp = peer_compact_split(p, rank_offset);
+        if (sp.on()) return sp.total();
+    }
     if (p.ranked_bytes.empty()) {
         p.ranked_bytes.resize((size_t) n_layers_);
         for (int l = 0; l < n_layers_; ++l) {
@@ -498,13 +535,24 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
         int cur_peer = homes_.peer;
         int cur_ram = homes_.ram;
-        for (int iter = 0; iter < 2; ++iter) {
+        core::policy::PeerSplit compact_split;
+        for (int iter = 0; iter < 3; ++iter) {
             std::vector<int> off((size_t) n_layers_, 0);
             for (int l = 0; l < n_layers_; ++l)
                 off[(size_t) l] = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), cur_ram);
-            const int exact_peer = std::min(peer_compact_count(p, off), n_expert_ - homes_.main);
+            core::policy::PeerSplit sp;
+            int exact_peer = 0;
+            if (s_.peer_split && peers_.size() > 1) {
+                sp = peer_compact_split(p, off);
+                exact_peer = sp.on() ? std::min(sp.total(), n_expert_ - homes_.main) : 0;
+            }
+            if (exact_peer <= 0) {
+                sp = {};
+                exact_peer = std::min(peer_compact_count(p, off), n_expert_ - homes_.main);
+            }
             const int next_peer = std::max(0, exact_peer);
             const int next_ram = n_expert_ - homes_.main - next_peer;
+            compact_split = std::move(sp);
             if (next_peer == cur_peer) break;
             cur_peer = next_peer;
             cur_ram = next_ram;
@@ -520,6 +568,11 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             peer_compact_ = true;
             homes_.peer = cur_peer;
             homes_.ram = cur_ram;
+            if (compact_split.on()) {
+                split_ = compact_split.total() == homes_.peer
+                             ? std::move(compact_split)
+                             : core::policy::split_trim(compact_split, homes_.peer);
+            }
             update_est_ram(homes_.ram == 0 ? 0 : new_cold);
         } else {
             peer_compact_ = false;
@@ -885,7 +938,12 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
     // holds more than the block deal gave it. The blocks stay as each layer's prompt-share card.
     split_ = {};
     uniform_peer_per_.clear();
-    peer_bw_.clear();
+    peer_bw_.assign(peers_.size(), 0.0);
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        const int pdev = peers_[c]->device();
+        for (size_t i = 1; i < s_.gpus.cards.size(); ++i)
+            if (s_.gpus.cards[i].device == pdev) peer_bw_[c] = s_.gpus.cards[i].info.mem_gbps;
+    }
     bool per_expert = false;
     bool all_same_blob = n_layers_ > 0;
     const uint64_t blob0 = n_layers_ > 0 ? (s_.layers[0].blob_bytes + 255) / 256 * 256 : 0;
