@@ -51,7 +51,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         const int64_t pgroups = split_peers
-            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 64)
+            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 128)
             : core::policy::peer_groups(T);
         if (split_peers) {
             for (int c = 0; c < n_peers; ++c) {
@@ -241,7 +241,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             std::memcpy(words + off_eid, h_ids_, (size_t) n_ids * 4);
             put_words(words, dev_plan_base, total_words, stream);
             auto* dp = (uint32_t*) dev_plan_base;
-            kernels::PdlScope pdl(true);
+            // On Blackwell (sm_120), PDL early-launch at wide ng > 6 floods all 170 SMs with spinning
+            // exl3_mid_v8_dev_kernel pdl_wait() blocks (~90-105us vs 8.9us plain on identical 5090s) and starves
+            // the trailing waves of exl3_pair_bands_v8_dev_kernel. Keep PDL only for small solo grids (ng <= 6).
+            kernels::PdlScope pdl(ng <= 6);
             kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, d_v8_descs_ + (size_t) il * (size_t) g_.n_expert,
                                                 (const int32_t*) (dp + off_eid), (const unsigned long long*) dp,
                                                 (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
@@ -563,7 +566,7 @@ bool KernelOps::routed_launch_bank(int il, int T, const float* w, float* out, fl
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         const int64_t pgroups = split_peers
-            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 64)
+            ? -std::clamp<int64_t>((int64_t) ((T * K + n_peers - 1) / n_peers) + 2, 3, 128)
             : core::policy::peer_groups(T);
         if (split_peers) {
             for (int c = 0; c < n_peers; ++c) {
@@ -738,7 +741,10 @@ bool KernelOps::routed_launch_bank(int il, int T, const float* w, float* out, fl
             std::memcpy(words + off_eid, hids, (size_t) n_ids * 4);
             put_words(words, dev_plan_base, total_words, stream);
             auto* dp = (uint32_t*) dev_plan_base;
-            kernels::PdlScope pdl(true);
+            // On Blackwell (sm_120), PDL early-launch at wide ng > 6 floods all 170 SMs with spinning
+            // exl3_mid_v8_dev_kernel pdl_wait() blocks (~90-105us vs 8.9us plain on identical 5090s) and starves
+            // the trailing waves of exl3_pair_bands_v8_dev_kernel. Keep PDL only for small solo grids (ng <= 6).
+            kernels::PdlScope pdl(ng <= 6);
             kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, d_v8_descs_ + (size_t) il * (size_t) g_.n_expert,
                                                 (const int32_t*) (dp + off_eid), (const unsigned long long*) dp,
                                                 (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
