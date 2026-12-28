@@ -50,8 +50,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
-                const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
                 const int np = peer_n(l);
+                const int hl_ram = split_.non_uniform() ? (n_expert_ - homes_.main - np - homes_.file) : homes_.ram;
+                const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), hl_ram);
                 for (int s = 0; s < np; ++s) {
                     if (split_.on() && (size_t) split_.card_of(l, s) != c) continue;   // another card's slot
                     const int64_t sz = (peer_compact_ && has_per_expert(l))
@@ -62,10 +63,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
-            const uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
+            const double link0 = !card_rates_.empty() ? card_rates_[0].link0 : 0.0;
+            const bool fast_link = (c >= card_rates_.size() || link0 <= 0.0 || card_rates_[c].link1 >= 0.70 * link0);
+            uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
+            if (peer_compact_ && split_.on() && peers_.size() > 1 && !fast_link) {
+                const uint64_t acc_b = (s_.share_max_tokens > 0 && s_.n_embd > 0)
+                                           ? (uint64_t) std::min(s_.share_max_tokens, 8192) * (uint64_t) s_.n_embd * 4ull
+                                           : 0ull;
+                prefill_keep = prefill_keep > acc_b ? prefill_keep - acc_b : 0;
+            }
             const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep, room = peers_[c]->room();
             const uint64_t slot = (max_blob + 255) / 256 * 256;
-            const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
+            const int max_fetch = (peer_compact_ && split_.on() && peers_.size() > 1)
+                                      ? (fast_link ? 2 : 0)
+                                      : core::policy::kPeerFetchSlots;
+            const int n = (max_fetch > 0 && room > keep)
+                              ? (int) std::min<uint64_t>((uint64_t) max_fetch, (room - keep) / slot)
+                              : 0;
             std::string se;
             if (n > 0 && !peers_[c]->open_scratch(n, max_blob, se))
                 basalt::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",

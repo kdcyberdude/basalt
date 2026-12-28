@@ -117,8 +117,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         if (any_mpeer) {
             if (ae.src.peer && ae.peer_card >= 0 && (size_t) ae.peer_card < n_mpeers && msp[(size_t) ae.peer_card]) {
-                // In fp16_x_only mode a peer has no FP32 d_x_ for fused small-row kernels; stage those on main.
-                if (msp[(size_t) ae.peer_card]->fp16_x_only() && ae.ne <= kStqFusedRows) {
+                // In fp16_x_only mode a peer has no FP32 d_x_ for fused small-row kernels; for T >= 512 we already
+                // broadcast FP16 x and run all peer experts on the FP16 dequant+GEMM path, so only offload tiny
+                // experts to main when T < 512.
+                if (T < 512 && msp[(size_t) ae.peer_card]->fp16_x_only() && ae.ne <= kStqFusedRows) {
                     other.push_back(ae);
                 } else {
                     mpeer_lists[(size_t) ae.peer_card].push_back(ae);

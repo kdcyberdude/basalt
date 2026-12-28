@@ -814,6 +814,129 @@ inline PeerSplit compact_peer_split(const std::vector<std::vector<uint64_t>>& ra
     return split_homes(best_per, card_bw);
 }
 
+/// Non-uniform per-layer compact PeerSplit for variable-size (per_expert / STQ v8) packs: starts from the uniform
+/// `compact_peer_split` floor and greedily fills every peer card's remaining VRAM headroom with exact per-expert
+/// byte accounting (`aligned256(ranked_bytes[l][off[l] + r])`), prioritizing layers by damped `layer_weights` while
+/// never exceeding `n_expert - rank_offset[l]` peer slots in any layer (so main-card lead copies always fit in RAM).
+inline PeerSplit compact_peer_split_non_uniform(const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                                                const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                                                const std::vector<uint64_t>& reserve, const std::vector<double>& card_bw,
+                                                const std::vector<float>& layer_weights, int n_expert,
+                                                uint64_t read_past = 64) {
+    PeerSplit base = compact_peer_split(ranked_bytes, rank_offset, room, reserve, card_bw, n_expert, read_past);
+    if (!base.on()) return base;
+    const size_t nc = room.size();
+    const int nl = (int) ranked_bytes.size();
+    std::vector<uint64_t> cap(nc, 0);
+    for (size_t c = 0; c < nc; ++c)
+        cap[c] = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+    std::vector<int> off(nl, 0), max_l(nl, 0), layer_sum(nl, 0);
+    std::vector<double> lw(nl, 1.0);
+    for (int l = 0; l < nl; ++l) {
+        off[(size_t) l] = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+        const int avail = std::min(n_expert, (int) ranked_bytes[(size_t) l].size()) - off[(size_t) l];
+        max_l[(size_t) l] = std::max(0, avail);
+        if (l < (int) layer_weights.size() && layer_weights[(size_t) l] > 0.0f)
+            lw[(size_t) l] = 0.5 + 0.5 * (double) layer_weights[(size_t) l];
+    }
+    std::vector<std::vector<int>> per_cl(nc, std::vector<int>((size_t) nl, 0));
+    for (size_t c = 0; c < nc; ++c) {
+        for (int l = 0; l < nl; ++l) {
+            per_cl[c][(size_t) l] = base.per[c];
+            layer_sum[(size_t) l] += base.per[c];
+        }
+    }
+    auto eval_layer = [&](int l, const std::vector<int>& per_l, std::vector<uint64_t>& out_c) {
+        out_c.assign(nc, 0);
+        const PeerSplit sl = split_homes(per_l, card_bw);
+        const auto& rb = ranked_bytes[(size_t) l];
+        const int o = off[(size_t) l];
+        for (size_t r = 0; r < sl.card.size(); ++r) {
+            const uint8_t c = sl.card[r];
+            const uint64_t b = rb[(size_t) (o + (int) r)];
+            out_c[c] += (b + 255) / 256 * 256;
+        }
+    };
+    std::vector<std::vector<uint64_t>> lbytes((size_t) nl, std::vector<uint64_t>(nc, 0));
+    std::vector<uint64_t> used(nc, 0);
+    std::vector<int> per_l(nc, 0);
+    for (int l = 0; l < nl; ++l) {
+        for (size_t c = 0; c < nc; ++c) per_l[c] = per_cl[c][(size_t) l];
+        eval_layer(l, per_l, lbytes[(size_t) l]);
+        for (size_t c = 0; c < nc; ++c) used[c] += lbytes[(size_t) l][c];
+    }
+    std::vector<size_t> corder(nc);
+    std::vector<int> lorder((size_t) nl);
+    std::vector<uint64_t> trial_b(nc, 0);
+    bool added_any = false;
+    for (;;) {
+        for (size_t c = 0; c < nc; ++c) corder[c] = c;
+        std::sort(corder.begin(), corder.end(), [&](size_t a, size_t b) {
+            const uint64_t ra = cap[a] > used[a] ? cap[a] - used[a] : 0;
+            const uint64_t rb = cap[b] > used[b] ? cap[b] - used[b] : 0;
+            return ra > rb;
+        });
+        for (int l = 0; l < nl; ++l) lorder[(size_t) l] = l;
+        std::sort(lorder.begin(), lorder.end(), [&](int a, int b) {
+            const double pa = lw[(size_t) a] / (double) (layer_sum[(size_t) a] + 1);
+            const double pb = lw[(size_t) b] / (double) (layer_sum[(size_t) b] + 1);
+            if (pa != pb) return pa > pb;
+            return a < b;
+        });
+        bool progressed = false;
+        for (size_t c : corder) {
+            if (cap[c] <= used[c]) continue;
+            for (int l : lorder) {
+                if (layer_sum[(size_t) l] >= max_l[(size_t) l]) continue;
+                for (size_t k = 0; k < nc; ++k) per_l[k] = per_cl[k][(size_t) l];
+                ++per_l[c];
+                eval_layer(l, per_l, trial_b);
+                bool fits = true;
+                for (size_t k = 0; k < nc; ++k) {
+                    const uint64_t next_u = used[k] - lbytes[(size_t) l][k] + trial_b[k];
+                    if (next_u > cap[k]) { fits = false; break; }
+                }
+                if (fits) {
+                    for (size_t k = 0; k < nc; ++k) {
+                        used[k] = used[k] - lbytes[(size_t) l][k] + trial_b[k];
+                        lbytes[(size_t) l][k] = trial_b[k];
+                    }
+                    ++per_cl[c][(size_t) l];
+                    ++layer_sum[(size_t) l];
+                    progressed = true;
+                    added_any = true;
+                    break;
+                }
+            }
+            if (progressed) break;
+        }
+        if (!progressed) break;
+    }
+    if (!added_any) return base;
+    PeerSplit s;
+    s.layer_lo.assign((size_t) nl + 1, 0);
+    for (int l = 0; l < nl; ++l) s.layer_lo[(size_t) l + 1] = s.layer_lo[(size_t) l] + layer_sum[(size_t) l];
+    const int tot = s.layer_lo.back();
+    s.layer_card.reserve((size_t) tot);
+    s.layer_local.reserve((size_t) tot);
+    std::vector<int32_t> cursor(nc, 0);
+    for (int l = 0; l < nl; ++l) {
+        for (size_t c = 0; c < nc; ++c) per_l[c] = per_cl[c][(size_t) l];
+        const PeerSplit sl = split_homes(per_l, card_bw);
+        for (uint8_t c : sl.card) {
+            s.layer_card.push_back(c);
+            s.layer_local.push_back(cursor[c]++);
+        }
+    }
+    s.card_total.assign(nc, 0);
+    s.per.assign(nc, 0);
+    for (size_t c = 0; c < nc; ++c) {
+        s.card_total[c] = (int) cursor[c];
+        s.per[c] = (int) cursor[c] / nl;
+    }
+    return s;
+}
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same

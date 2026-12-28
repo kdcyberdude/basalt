@@ -113,7 +113,8 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
         : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
 }
 
-core::policy::PeerSplit ExpertTier::peer_compact_split(OpenProbe& p, const std::vector<int>& rank_offset) const {
+core::policy::PeerSplit ExpertTier::peer_compact_split(OpenProbe& p, const std::vector<int>& rank_offset,
+                                                       bool allow_non_uniform) const {
     if (!p.any_per_expert || !s_.peer_split || peers_.size() < 2) return {};
     if (p.ranked_bytes.empty()) {
         p.ranked_bytes.resize((size_t) n_layers_);
@@ -132,17 +133,30 @@ core::policy::PeerSplit ExpertTier::peer_compact_split(OpenProbe& p, const std::
                 eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
         }
     }
-    const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
+    const double link0 = !card_rates_.empty() ? card_rates_[0].link0 : 0.0;
+    const uint64_t slow_acc_save = (s_.share_max_tokens > 0 && s_.n_embd > 0)
+                                       ? (uint64_t) std::min(s_.share_max_tokens, 8192) * (uint64_t) s_.n_embd * 4ull
+                                       : 0ull;
     std::vector<uint64_t> base_res(eff_room.size(), 0);
     std::vector<uint64_t> fetch_res(eff_room.size(), 0);
     for (size_t c = 0; c < eff_room.size(); ++c) {
-        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
-        fetch_res[c] = base_res[c] + fetch_need;
+        const bool fast_link = (c >= card_rates_.size() || link0 <= 0.0 || card_rates_[c].link1 >= 0.70 * link0);
+        uint64_t pk = peer_prefill_keep(peer_init_room_[c]);
+        if (!fast_link && pk > slow_acc_save) pk -= slow_acc_save;
+        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + pk;
+        // Multi-peer STQ stripes fetches across fast x16 peers (skipping slow x8 links), so 2 slots per fast peer
+        // (>= 10 total) keeps full fetch parallelism while reclaiming ~144-192 MiB/card for permanent peer homes.
+        const uint64_t fetch_need_c = fast_link ? (2ull * p.max_blob) : 0ull;
+        fetch_res[c] = base_res[c] + fetch_need_c;
     }
-    core::policy::PeerSplit sp =
-        core::policy::compact_peer_split(p.ranked_bytes, rank_offset, eff_room, fetch_res, peer_bw_, n_expert_);
-    if (!sp.on())
-        sp = core::policy::compact_peer_split(p.ranked_bytes, rank_offset, eff_room, base_res, peer_bw_, n_expert_);
+    auto pick = [&](const std::vector<uint64_t>& res) {
+        return allow_non_uniform
+                   ? core::policy::compact_peer_split_non_uniform(p.ranked_bytes, rank_offset, eff_room, res, peer_bw_,
+                                                                  s_.layer_weights, n_expert_)
+                   : core::policy::compact_peer_split(p.ranked_bytes, rank_offset, eff_room, res, peer_bw_, n_expert_);
+    };
+    core::policy::PeerSplit sp = pick(fetch_res);
+    if (!sp.on()) sp = pick(base_res);
     return sp;
 }
 
@@ -533,17 +547,21 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     };
     if (p.any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
+        const bool allow_nu =
+            s_.peer_split && peers_.size() > 1 && homes_.main == 0 && s_.diag_tier_ram < 0 && s_.gpus.given.empty();
         int cur_peer = homes_.peer;
         int cur_ram = homes_.ram;
+        std::vector<int> off((size_t) n_layers_, 0);
         core::policy::PeerSplit compact_split;
         for (int iter = 0; iter < 3; ++iter) {
-            std::vector<int> off((size_t) n_layers_, 0);
             for (int l = 0; l < n_layers_; ++l)
-                off[(size_t) l] = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), cur_ram);
+                off[(size_t) l] = homes_.main > 0 ? homes_.main
+                                                  : (allow_nu ? std::min((int) base_n(l), n_expert_)
+                                                              : std::min((int) base_n(l), cur_ram));
             core::policy::PeerSplit sp;
             int exact_peer = 0;
             if (s_.peer_split && peers_.size() > 1) {
-                sp = peer_compact_split(p, off);
+                sp = peer_compact_split(p, off, allow_nu);
                 exact_peer = sp.on() ? std::min(sp.total(), n_expert_ - homes_.main) : 0;
             }
             if (exact_peer <= 0) {
@@ -557,7 +575,17 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             cur_peer = next_peer;
             cur_ram = next_ram;
         }
-        const uint64_t new_cold = (homes_.main + cur_peer) > 0 ? cold_ram_bytes(homes_.main + cur_peer) : p.compact_ram_total;
+        uint64_t new_cold = 0;
+        if (compact_split.non_uniform()) {
+            for (int l = 0; l < n_layers_; ++l) {
+                const int lead_l = off[(size_t) l];
+                const int np_l = compact_split.layer_slots(l);
+                for (int r = 0; r < lead_l; ++r) new_cold += blob_bytes_at(l, ranked(l, r));
+                for (int r = lead_l + np_l; r < n_expert_; ++r) new_cold += blob_bytes_at(l, ranked(l, r));
+            }
+        } else {
+            new_cold = (homes_.main + cur_peer) > 0 ? cold_ram_bytes(homes_.main + cur_peer) : p.compact_ram_total;
+        }
         const bool ram_fits =
             cur_ram == 0 ||
             (s_.diag_tier_ram >= 0
@@ -568,12 +596,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             peer_compact_ = true;
             homes_.peer = cur_peer;
             homes_.ram = cur_ram;
-            if (compact_split.on()) {
+            if (compact_split.non_uniform()) {
+                split_ = std::move(compact_split);
+            } else if (compact_split.on()) {
                 split_ = compact_split.total() == homes_.peer
                              ? std::move(compact_split)
                              : core::policy::split_trim(compact_split, homes_.peer);
             }
-            update_est_ram(homes_.ram == 0 ? 0 : new_cold);
+            update_est_ram(homes_.ram == 0 && !split_.non_uniform() ? 0 : new_cold);
         } else {
             peer_compact_ = false;
             homes_.peer = std::min(homes_.peer, p.uniform_peer_slots);
@@ -586,7 +616,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                                         : ((uint64_t) homes_.ram + ram_extra_fb) * p.one_each_ram);
         }
     }
-    if (split_.non_uniform() && (homes_.main > 0 || homes_.file > 0 || p.any_per_expert || lead_on_ || s_.diag_tier_ram >= 0)) {
+    if (split_.non_uniform() && (homes_.main > 0 || homes_.file > 0 || (p.any_per_expert && !peer_compact_) || lead_on_ || s_.diag_tier_ram >= 0)) {
         split_ = uniform_peer_per_.empty() ? core::policy::PeerSplit{} : core::policy::split_homes(uniform_peer_per_, peer_bw_);
         homes_.peer = split_.on() ? std::min(homes_.peer, split_.total()) : homes_.peer;
     }
@@ -596,7 +626,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     ram_places_ = 0;
     lead_on_ = false;
     ram_home_.clear();
-    if (s_.lead_copies && homes_.main == 0 && !peers_.empty() && homes_.file == 0 && homes_.ram > 0 && ram_cap > homes_.ram) {
+    if (!split_.non_uniform() && s_.lead_copies && homes_.main == 0 && !peers_.empty() && homes_.file == 0 && homes_.ram > 0 && ram_cap > homes_.ram) {
         // Copies-only beside a second card: the card's copy slots past the RAM head would stay empty (a copy is made from
         // RAM), so load_ram() also holds the hottest experts the second card homes, as many as the free RAM this start saw
         // has room for beside the tier's own (a busy machine takes fewer, never fails the start). Such a RAM tier is packed
@@ -653,7 +683,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         // Reserve spare pinned RAM places (leaving >= max(24 GiB, 1/8 usable) free for OS/KV cache)
         // as write-once peer shadows so promoted experts keep their RAM copy and re-evictions need 0 B D2H.
         uint64_t own_ram = (uint64_t) (homes_.ram + 1) * p.one_each_ram;
-        if (split_.non_uniform()) {
+        if (split_.non_uniform() && !peer_compact_) {
             own_ram = 0;
             for (int l = 0; l < n_layers_; ++l)
                 own_ram += (uint64_t) (n_expert_ - peer_n(l) + 1) * s_.layers[(size_t) l].blob_bytes;
@@ -674,7 +704,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             }
         }
     }
-    if (split_.non_uniform()) {
+    if (split_.non_uniform() && !peer_compact_) {
         layer_ram_held_.resize((size_t) n_layers_, 0);
         layer_ram_places_.resize((size_t) n_layers_, 0);
         uint64_t exact_ram = 0;

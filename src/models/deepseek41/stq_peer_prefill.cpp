@@ -592,7 +592,7 @@ StqPeerPrefill::~StqPeerPrefill() {
 }
 
 uint64_t StqPeerPrefill::min_reserve_bytes(const Dims& d) {
-    return prefillp::stq_peer_reserve_bytes(to_plan_dims(d));
+    return prefillp::stq_peer_reserve_bytes(to_plan_dims(d), d.enable_reduce, d.allow_fp16_x);
 }
 
 bool StqPeerPrefill::is_open() const { return m_ && m_->open_; }

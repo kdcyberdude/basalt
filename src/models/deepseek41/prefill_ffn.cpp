@@ -240,7 +240,10 @@ bool PrefillFfnImpl::init(std::string& err) {
             const int open_cap = std::max(cap_, prefillp::kHomeChunk);
             stq_peers_.resize(n_peers);
             int actual_cap = open_cap;
+            const auto& cr = tier_->card_share_rates();
+            const double link0 = !cr.empty() ? cr[0].link0 : 0.0;
             for (size_t c = 0; c < n_peers; ++c) {
+                const bool fast_link = (c >= cr.size() || link0 <= 0.0 || cr[c].link1 >= 0.70 * link0);
                 StqPeerPrefill::Dims dims;
                 dims.main_device = device_;
                 dims.peer_device = tier_->peers()[c]->device();
@@ -250,7 +253,7 @@ bool PrefillFfnImpl::init(std::string& err) {
                 dims.max_rows = (int64_t) open_cap * g_.n_used;
                 dims.max_blob_bytes = max_blob;
                 dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
-                dims.enable_reduce = (tier_->peer_homes() == 0) || (tier_->peer_split().on() && n_peers > 1);
+                dims.enable_reduce = (tier_->peer_homes() == 0) || (tier_->peer_split().on() && n_peers > 1 && fast_link);
                 dims.allow_fp16_x = (x_f16_ != nullptr);
                 auto sp = std::make_shared<StqPeerPrefill>();
                 std::string pe;

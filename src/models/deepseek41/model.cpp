@@ -360,12 +360,16 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
     }
     if (has_stq_layer && s.share_max_tokens > 0) {
+        const bool multi_peer = s.peer_split && s.gpus.cards.size() > 2;
+        const int res_tokens = multi_peer ? std::min(s.share_max_tokens, prefillp::kHomeChunk) : s.share_max_tokens;
         StqPeerPrefill::Dims sp;
         sp.n_embd = g.n_embd;
         sp.n_ff = g.n_ff_exp;
-        sp.max_tokens = s.share_max_tokens;
-        sp.max_rows = (int64_t) s.share_max_tokens * g.n_used;
+        sp.max_tokens = res_tokens;
+        sp.max_rows = (int64_t) res_tokens * g.n_used;
         sp.max_blob_bytes = max_stq_blob;
+        sp.enable_reduce = multi_peer;
+        sp.allow_fp16_x = multi_peer;
         s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
     }
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free

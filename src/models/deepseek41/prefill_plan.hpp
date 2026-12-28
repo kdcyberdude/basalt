@@ -442,9 +442,10 @@ inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, 
 
 /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest
 /// chunk candidate (`kStqPeerMinChunkRows`) plus runtime slack after peer slot and scratch allocations.
-inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
-    const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
-    return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
+inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d, bool with_acc = false, bool fp16_x = false) {
+    const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows, with_acc, fp16_x);
+    const uint64_t tier_slack = fp16_x ? (32ull << 20) : kStqPeerTierSlackBytes;
+    return fp > 0 ? fp + kStqPeerSlackBytes + tier_slack : 0;
 }
 
 // The layer split count alone cannot rule out a peer, even when this layer has no peer share.
