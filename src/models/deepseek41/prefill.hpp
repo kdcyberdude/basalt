@@ -38,12 +38,23 @@ public:
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const model::PrefillCallbacks& callbacks,
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
+    /// One micro-batch of packed sessions inside a 2-stage pipelined prefill pass (`run_packed_pipeline`).
+    struct PackedMicroBatch {
+        std::vector<PackedSeg> segs;
+    };
     /// Runs `n_segs` sessions' contiguous text slices (sum of n_tokens <= capacity()) in a single packed forward pass:
     /// shared embeddings/Engram/dense/MoE across all tokens, strictly isolated per-segment Engram n-grams & KV caches.
     virtual bool run_packed(const PackedSeg* segs, int n_segs, std::string& err) {
         (void) segs; (void) n_segs;
         err = "deepseek41: packed prefill not implemented";
         return false;
+    }
+    /// Runs multiple packed micro-batches across a 2-stage split pipeline, overlapping Stage 0 (card 0, layers 0..cut-1)
+    /// of micro-batch m with Stage 1 (card 1, layers cut..n_layers-1) of micro-batch m-1 across disjoint peer groups.
+    virtual bool run_packed_pipeline(const std::vector<PackedMicroBatch>& batches, std::string& err) {
+        for (const PackedMicroBatch& b : batches)
+            if (!run_packed(b.segs.data(), (int) b.segs.size(), err)) return false;
+        return true;
     }
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;

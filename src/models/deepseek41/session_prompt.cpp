@@ -185,7 +185,50 @@ model::Result Session::prefill_packed(const model::PackedPrefillSeg* segs, int n
     }
     forget_tier_use();
 
-    const int plan_tokens = std::min(total_tokens, prefill_packed_cap());
+    static const bool pack_pipe_on = [] {
+        const char* v = std::getenv("BASALT_PACK_PIPE");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    static const int pack_micro_cap_cfg = [] {
+        if (const char* v = std::getenv("BASALT_PACK_MICRO_CAP")) {
+            const int n = std::atoi(v);
+            if (n >= prefillp::kMinChunk && n <= prefillp::kMaxChunk) return n;
+        }
+        return 4096;
+    }();
+    const bool use_pipeline = split_ && pack_pipe_on && n_segs >= 2 && total_tokens >= 1024;
+    const int full_cap = prefill_packed_cap();
+    int plan_tokens = std::min(total_tokens, full_cap);
+    int micro_target = plan_tokens;
+    int micro_hard_cap = full_cap;
+    if (use_pipeline) {
+        micro_hard_cap = std::min(pack_micro_cap_cfg, full_cap);
+        // Closed-form optimal 2-stage pipeline micro-batch count balancing Stage 0/1 bubble against fixed per-pass sweep:
+        // M* = sqrt(T_tot / 600), clamped to [2, n_segs]. Also shrinks workspace cap_ from 8192 -> <= 4096 (half VRAM lending!).
+        const int target_m = std::clamp((int) std::llround(std::sqrt((double) total_tokens / 600.0)), 2, n_segs);
+        micro_target = std::min(micro_hard_cap, std::max(512, (total_tokens + target_m - 1) / target_m));
+        // Estimate maximum micro-batch size keeping whole segments intact whenever <= micro_hard_cap.
+        int est_max = 0, cur_sum = 0;
+        for (int i = 0; i < n_segs; ++i) {
+            const int nt = segs[i].n_tokens;
+            if (nt >= micro_hard_cap) {
+                if (cur_sum > 0) { est_max = std::max(est_max, cur_sum); cur_sum = 0; }
+                est_max = micro_hard_cap;
+                continue;
+            }
+            if (cur_sum > 0 && cur_sum + nt > micro_target && cur_sum + nt > micro_hard_cap) {
+                est_max = std::max(est_max, cur_sum);
+                cur_sum = nt;
+            } else if (cur_sum > 0 && cur_sum >= micro_target) {
+                est_max = std::max(est_max, cur_sum);
+                cur_sum = nt;
+            } else {
+                cur_sum += nt;
+            }
+        }
+        est_max = std::max(est_max, cur_sum);
+        plan_tokens = std::min(std::max(est_max, prefillp::kMinChunk), micro_hard_cap);
+    }
     if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
     const bool kept = open_prompt_path(plan_tokens);
     if (!kept && plan_tokens > prefillp::kShortPrompt) {
@@ -208,59 +251,100 @@ model::Result Session::prefill_packed(const model::PackedPrefillSeg* segs, int n
     if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/false);
 
     const int cap = prefill_->capacity();
-    std::vector<int> cur_off((size_t) n_segs, 0);
     for (int i = 0; i < n_segs; ++i)
         ss[(size_t) i]->kv_valid_ = std::min(ss[(size_t) i]->kv_valid_, segs[i].pos);
 
-    for (;;) {
-        std::vector<Prefill::PackedSeg> batch;
-        std::vector<Session*> batch_ss;
-        int batch_tok = 0;
-        for (int i = 0; i < n_segs && batch_tok < cap; ++i) {
-            const int rem = segs[i].n_tokens - cur_off[(size_t) i];
-            if (rem <= 0) continue;
-            const int take = std::min(rem, cap - batch_tok);
-            Session* s = ss[(size_t) i];
-            Prefill::PackedSeg ps;
-            ps.ops[0] = s->op_[0].get();
-            ps.ops[1] = s->nc_ > 1 ? s->op_[1].get() : nullptr;
-            ps.tokens = segs[i].tokens + cur_off[(size_t) i];
-            ps.n_tokens = take;
-            ps.pos0 = segs[i].pos + cur_off[(size_t) i];
-            ps.hist = &s->hist_;
-            if (s->drafter_) {
-                const bool first_in_batch = batch.empty();
-                ps.layer_tap = [s, first_in_batch](int il, const float* x_seg, int T_seg, void* st) {
-                    const int card = s->m_.card_of(il);
-                    if (first_in_batch && il == s->feat_first_on_[(size_t) card] && card == s->drafter_card_)
-                        s->drafter_->after_staging(st);
-                    const int slot = s->drafter_->feature_slot(il);
-                    if (slot < 0) return;
-                    s->tap_rows_ = std::min(T_seg, kDsparkWindow);
-                    const size_t n = (size_t) s->g_.n_embd;
-                    dspark_hc_mean(x_seg + (size_t) (T_seg - s->tap_rows_) * kHcMult * n, s->tap_rows_, (int) n,
-                                   s->dfeat_on(card) + (size_t) slot * n, s->drafter_->feature_floats(), st);
-                };
-                ps.seg_done = [s](int T_seg, int64_t pos0, std::string& ferr) {
-                    s->staged_ = false;
-                    s->feat_pos0_ = pos0 + T_seg - s->tap_rows_;
-                    s->feat_n_ = s->tap_rows_;
-                    s->tap_rows_ = 0;
-                    return s->flush_features(pos0 + T_seg, ferr);
-                };
-            }
-            batch.push_back(std::move(ps));
-            batch_ss.push_back(s);
-            cur_off[(size_t) i] += take;
-            batch_tok += take;
+    auto make_packed_seg = [&](int i, int off, int take, bool first_in_batch) {
+        Session* s = ss[(size_t) i];
+        Prefill::PackedSeg ps;
+        ps.ops[0] = s->op_[0].get();
+        ps.ops[1] = s->nc_ > 1 ? s->op_[1].get() : nullptr;
+        ps.tokens = segs[i].tokens + off;
+        ps.n_tokens = take;
+        ps.pos0 = segs[i].pos + off;
+        ps.hist = &s->hist_;
+        if (s->drafter_) {
+            ps.layer_tap = [s, first_in_batch](int il, const float* x_seg, int T_seg, void* st) {
+                const int card = s->m_.card_of(il);
+                if (first_in_batch && il == s->feat_first_on_[(size_t) card] && card == s->drafter_card_)
+                    s->drafter_->after_staging(st);
+                const int slot = s->drafter_->feature_slot(il);
+                if (slot < 0) return;
+                s->tap_rows_ = std::min(T_seg, kDsparkWindow);
+                const size_t n = (size_t) s->g_.n_embd;
+                dspark_hc_mean(x_seg + (size_t) (T_seg - s->tap_rows_) * kHcMult * n, s->tap_rows_, (int) n,
+                               s->dfeat_on(card) + (size_t) slot * n, s->drafter_->feature_floats(), st);
+            };
+            ps.seg_done = [s](int T_seg, int64_t pos0, std::string& ferr) {
+                s->staged_ = false;
+                s->feat_pos0_ = pos0 + T_seg - s->tap_rows_;
+                s->feat_n_ = s->tap_rows_;
+                s->tap_rows_ = 0;
+                return s->flush_features(pos0 + T_seg, ferr);
+            };
         }
-        if (batch.empty()) break;
-        if (!prefill_->run_packed(batch.data(), (int) batch.size(), err)) return prompt_failed(err);
-        for (Session* s : batch_ss) {
+        return ps;
+    };
+
+    if (use_pipeline) {
+        const int eff_hard = std::min(cap, micro_hard_cap);
+        const int eff_target = std::min(eff_hard, micro_target);
+        std::vector<Prefill::PackedMicroBatch> batches;
+        std::vector<int> cur_off((size_t) n_segs, 0);
+        for (;;) {
+            Prefill::PackedMicroBatch mb;
+            int mb_tok = 0;
+            for (int i = 0; i < n_segs; ++i) {
+                const int rem = segs[i].n_tokens - cur_off[(size_t) i];
+                if (rem <= 0) continue;
+                // Keep whole segments intact when they fit in eff_hard so adjacent micro-batches are 100% session-disjoint.
+                if (mb_tok > 0 && rem <= eff_hard && (mb_tok + rem > eff_hard || mb_tok >= eff_target)) break;
+                const int take = std::min(rem, eff_hard - mb_tok);
+                if (take <= 0) break;
+                mb.segs.push_back(make_packed_seg(i, cur_off[(size_t) i], take, mb.segs.empty()));
+                cur_off[(size_t) i] += take;
+                mb_tok += take;
+                if (mb_tok >= eff_hard) break;
+            }
+            if (mb.segs.empty()) break;
+            batches.push_back(std::move(mb));
+        }
+        if (batches.size() >= 2) {
+            if (!prefill_->run_packed_pipeline(batches, err)) return prompt_failed(err);
+        } else if (batches.size() == 1) {
+            if (!prefill_->run_packed(batches[0].segs.data(), (int) batches[0].segs.size(), err))
+                return prompt_failed(err);
+        }
+        for (Session* s : ss) {
             s->kv_valid_ = (int64_t) s->hist_.size();
             if (s->drafter_) {
                 core::OnDevice here(s->cs_[0].dev);
                 cudaStreamSynchronize(s->stream_on(0));
+            }
+        }
+    } else {
+        std::vector<int> cur_off((size_t) n_segs, 0);
+        for (;;) {
+            std::vector<Prefill::PackedSeg> batch;
+            std::vector<Session*> batch_ss;
+            int batch_tok = 0;
+            for (int i = 0; i < n_segs && batch_tok < cap; ++i) {
+                const int rem = segs[i].n_tokens - cur_off[(size_t) i];
+                if (rem <= 0) continue;
+                const int take = std::min(rem, cap - batch_tok);
+                batch.push_back(make_packed_seg(i, cur_off[(size_t) i], take, batch.empty()));
+                batch_ss.push_back(ss[(size_t) i]);
+                cur_off[(size_t) i] += take;
+                batch_tok += take;
+            }
+            if (batch.empty()) break;
+            if (!prefill_->run_packed(batch.data(), (int) batch.size(), err)) return prompt_failed(err);
+            for (Session* s : batch_ss) {
+                s->kv_valid_ = (int64_t) s->hist_.size();
+                if (s->drafter_) {
+                    core::OnDevice here(s->cs_[0].dev);
+                    cudaStreamSynchronize(s->stream_on(0));
+                }
             }
         }
     }

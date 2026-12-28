@@ -625,11 +625,17 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         for (size_t c : planned_slow_order) {
             if (!mpeer_lists[c].empty()) active_mpeers.push_back(c);
         }
+        int64_t non_ring_rows = 0;
+        for (size_t c : active_mpeers) {
+            if (std::find(ring_mpeers.begin(), ring_mpeers.end(), c) != ring_mpeers.end()) continue;
+            for (const ActiveExp& ae : mpeer_lists[c]) non_ring_rows += ae.ne;
+        }
         const int64_t rows_cap = (int64_t) cap_ * (int64_t) K;
-        // Use pipelined ring reduce-scatter across fast x16 peers whenever their combined rows exceed T and fit in
-        // `rows_` (`cap_ * K`); slow x8 peers stream their few rows directly to `rows_` overlapped with compute so
-        // they never bottleneck the ring.
-        mpeer_ring_reduce = unique_tok && ring_mpeers.size() >= 2 && ring_rows > T && (tok_n + T <= rows_cap);
+        // Enable peer-side weighted pre-reduction for both multi-peer rings (Stage 0: {3,4,5}) AND single fast
+        // peers (Stage 1: GPU 2, cutting GPU 2 -> GPU 1 PCIe return traffic ~4x and fusing accum into TC GEMM!)
+        // whenever combined ring peer rows exceed T and the reduced [T, n] output fits beside non-ring rows.
+        mpeer_ring_reduce =
+            unique_tok && ring_mpeers.size() >= 1 && ring_rows > T && (tok_n + non_ring_rows + T <= rows_cap);
         if (mpeer_ring_reduce) {
             for (size_t c : ring_mpeers) {
                 mpeer_in_ring[c] = 1;
@@ -837,13 +843,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 pe.out_off = red_c ? 0 : (ae.pos - mpeer_pos[c]);
                 peer_ex.push_back(pe);
             }
+            const bool keep_acc_c = red_c && (ring_mpeers.size() >= 2);
             float* dst_c = red_c ? mpeer_acc_dev : (rows_ + (size_t) mpeer_pos[c] * (size_t) n);
             if (!msp[c]->run(x, T, limit, peer_ex, dst_c, st, err, x_f16_,
                              red_c ? w : nullptr, red_c ? T * K : 0,
-                             x_pre_staged ? (void*) x_f16_ev_ : nullptr, use_2hop, use_f16_bcast, red_c))
+                             x_pre_staged ? (void*) x_f16_ev_ : nullptr, use_2hop, use_f16_bcast, keep_acc_c))
                 return false;
             mpj.armed.push_back(msp[c]);
-            mpj.in_ring.push_back(red_c ? 1 : 0);
+            mpj.in_ring.push_back(keep_acc_c ? 1 : 0);
         }
         // Queue ONLY the peer-to-peer DMA ring reduce-scatter on peer `out_stream`s RIGHT NOW (before GPU 0 runs
         // Phase 1 & Phase 2!) so peer compute + P2P ring reduction overlap 100% with GPU 0 Phase 1 & Phase 2.

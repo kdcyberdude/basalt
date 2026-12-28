@@ -35,7 +35,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -90,6 +94,10 @@ public:
         if (ev_in_) {
             core::OnDevice here(dev_[1]);
             cudaEventDestroy(ev_in_);
+        }
+        if (ev_handoff_done_) {
+            core::OnDevice here(dev_[1]);
+            cudaEventDestroy(ev_handoff_done_);
         }
         if (h_x_) cudaFreeHost(h_x_);
         if (h_c_) cudaFreeHost(h_c_);
@@ -192,8 +200,10 @@ public:
             {
                 core::OnDevice here(dev_[1]);
                 if (cudaEventCreate(&ev_in_) != cudaSuccess) ev_in_ = nullptr;
+                if (cudaEventCreateWithFlags(&ev_handoff_done_, cudaEventDisableTiming) != cudaSuccess)
+                    ev_handoff_done_ = nullptr;
             }
-            if (!ev_link_ || !ev_in_) {
+            if (!ev_link_ || !ev_in_ || !ev_handoff_done_) {
                 err = "cannot create a CUDA event";
                 return false;
             }
@@ -523,6 +533,500 @@ public:
         if (nc_ > 1 && n_run > xcut_) all_ms += elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
         basalt::log::info("basalt deepseek41", "packed prefill chunk of %d tokens (%d sessions): attention %.0f ms, ffn %.0f ms, engram %.0f ms, total %.0f ms",
                           T_tot, n_segs, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, all_ms);
+        rollback.commit = true;
+        return true;
+    }
+
+    bool run_packed_pipeline(const std::vector<PackedMicroBatch>& batches, std::string& err) override {
+        static const bool pipe_on = [] {
+            const char* v = std::getenv("BASALT_PACK_PIPE");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        const EngramInfo& en = m_.pack().engram;
+        const bool all_engram_stage0 = std::all_of(en.layers.begin(), en.layers.end(),
+                                                   [&](int il) { return m_.card_of(il) == 0; });
+        bool any_file_reads = false;
+        {
+            std::string te;
+            for (int c = 0; c < nc_; ++c)
+                if (const core::ExpertTier* tc = op_[c] ? op_[c]->expert_tier(te) : nullptr; tc && tc->reads_open())
+                    any_file_reads = true;
+        }
+        const bool can_pipe = pipe_on && batches.size() >= 2 && nc_ == 2 && dev_[0] != dev_[1] && peer_ &&
+                              !split_stq_[0] && !split_stq_[1] && !split_share_[0] && !split_share_[1] &&
+                              dump_dir_.empty() && !any_file_reads && all_engram_stage0 &&
+                              xcut_ > 0 && xcut_ < g_.n_layers;
+        if (!can_pipe) {
+            for (const PackedMicroBatch& b : batches)
+                if (!run_packed(b.segs.data(), (int) b.segs.size(), err)) return false;
+            return true;
+        }
+
+        cancel_ahead();
+        cut_ = 0;
+        left_rows_ = false;
+        err_.clear();
+        const auto wall_t0 = std::chrono::steady_clock::now();
+
+        struct HistSnap {
+            std::vector<int32_t>* h = nullptr;
+            size_t before = 0;
+        };
+        std::vector<HistSnap> snaps;
+        auto track_hist = [&](std::vector<int32_t>* h) {
+            for (const HistSnap& hs : snaps)
+                if (hs.h == h) return;
+            snaps.push_back({h, h->size()});
+        };
+        int grand_tokens = 0;
+        int grand_segs = 0;
+        const int M = (int) batches.size();
+        std::vector<int> batch_T((size_t) M, 0);
+        std::vector<std::vector<int>> batch_off((size_t) M);
+        for (int m = 0; m < M; ++m) {
+            const auto& segs = batches[(size_t) m].segs;
+            if (segs.empty()) {
+                err = "deepseek41: empty packed pipeline micro-batch";
+                return false;
+            }
+            int T_m = 0;
+            batch_off[(size_t) m].resize(segs.size(), 0);
+            for (size_t s = 0; s < segs.size(); ++s) {
+                if (!segs[s].tokens || !segs[s].hist || segs[s].n_tokens < 1 || !segs[s].ops[0] || !segs[s].ops[1]) {
+                    err = "deepseek41: invalid packed pipeline segment";
+                    return false;
+                }
+                track_hist(segs[s].hist);
+                batch_off[(size_t) m][s] = T_m;
+                T_m += segs[s].n_tokens;
+            }
+            if (T_m > cap_) {
+                err = "deepseek41: packed pipeline micro-batch exceeds workspace capacity";
+                return false;
+            }
+            batch_T[(size_t) m] = T_m;
+            grand_tokens += T_m;
+            grand_segs += (int) segs.size();
+        }
+
+        struct PipeHistRollback {
+            const std::vector<HistSnap>& snaps;
+            bool commit = false;
+            ~PipeHistRollback() {
+                if (!commit)
+                    for (const HistSnap& hs : snaps) hs.h->resize(hs.before);
+            }
+        } rollback{snaps, false};
+
+        const size_t n = (size_t) g_.n_embd;
+        const int n_run = g_.n_layers;
+        const int n_ffn = g_.n_layers - 1;
+        const int n_cols = en.hash.n_cols();
+        const int K = g_.n_used;
+        HcArgs hca;
+        hca.n_embd = (int) n;
+        hca.rms_eps = 1e-20f;
+        hca.hc_eps = g_.hc_eps;
+        hca.sinkhorn_iters = g_.sinkhorn_iters;
+        RouterArgs ra;
+        ra.n_expert = g_.n_expert;
+        ra.n_embd = (int) n;
+        ra.k = K;
+        ra.weight_scale = g_.weight_scale;
+
+        struct Stage1Job {
+            int m = -1;
+            int T = 0;
+            float* pre_prev = nullptr;
+            std::vector<LayerOps::PackedAttnOp> attn_ops;
+        };
+        std::mutex s1_mu;
+        std::condition_variable s1_cv;
+        bool s1_stop = false;
+        bool s1_busy = false;
+        bool s1_ok = true;
+        std::string s1_err;
+        Stage1Job s1_job;
+
+        auto run_stage1_body = [&](const Stage1Job& job, std::string& lerr) -> bool {
+            const auto& segs = batches[(size_t) job.m].segs;
+            const auto& seg_off = batch_off[(size_t) job.m];
+            const int T_m = job.T;
+            const int n_segs_m = (int) segs.size();
+            core::OnDevice here(dev_[1]);
+            Card& cd = cd_[1];
+            cudaStream_t st = st_[1];
+            if (cd.ffn && n_ffn > xcut_)
+                cd.ffn->chunk_layers(std::vector<int>((size_t) (n_ffn - xcut_), T_m));
+            float* pre_prev = job.pre_prev;
+            for (int il = xcut_; il < n_run; ++il) {
+                for (int s = 0; s < n_segs_m; ++s) {
+                    if (segs[(size_t) s].layer_tap)
+                        segs[(size_t) s].layer_tap(il, cd.x + (size_t) seg_off[(size_t) s] * 4 * n,
+                                                   segs[(size_t) s].n_tokens, st);
+                }
+                hc_mixes_prompt(cd.x, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
+                                wf(il, "hc_attn_base.weight"), T_m, hca, cd.hc_ws, cd.coef_a, st);
+                hc_pre_rms_norm(cd.x, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T_m, (int) n, g_.rms_eps,
+                                nullptr, cd.normed, st);
+                const bool upload_pos = (il == xcut_);
+                if (!op_[1]->attention_batch_packed(il, job.attn_ops.data(), n_segs_m, T_m, upload_pos,
+                                                    cd.normed, cd.attn, (int) n, st, lerr))
+                    return false;
+                if (il < n_ffn) {
+                    hc_post(cd.attn, cd.x, cd.coef_a, kHcCoef, T_m, (int) n, cd.x2, st);
+                    float* coef_f = cd.coef_f[il & 1];
+                    hc_mixes_prompt(cd.x2, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                    wf(il, "hc_ffn_base.weight"), T_m, hca, cd.hc_ws, coef_f, st);
+                    hc_pre_rms_norm(cd.x2, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T_m, (int) n, g_.rms_eps,
+                                    nullptr, cd.normed, st);
+                    const float* bias = wf(il, "exp_probs_b.bias");
+                    const float* nx = cd.normed;
+                    route_tokens(m_, il, nx, bias, T_m, ra, cd.rlogits, cd.ids, cd.rw, st, T_m >= 256 && n % 32 == 0);
+                    if (cd.ffn) {
+                        if (!cd.ffn->prepare_routed(il, T_m, cd.ids, st, nx, lerr)) return false;
+                        if (!cd.ffn->routed(il, T_m, nx, cd.ids, cd.rw, cd.moe, st, lerr, cd.sh)) return false;
+                    } else {
+                        if (!op_[1]->routed_experts_batch(il, 0, T_m, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, lerr))
+                            return false;
+                        if (!op_[1]->shared_expert_batch(il, 0, T_m, nx, cd.sh, (int) n, st, lerr)) return false;
+                    }
+                    add(cd.moe, cd.sh, cd.sum, (int) (T_m * n), st);
+                    hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T_m, (int) n, cd.x, st);
+                    pre_prev = coef_f;
+                }
+            }
+            if (cudaStreamSynchronize(st) != cudaSuccess) {
+                lerr = "deepseek41: packed pipeline stage-1 stream sync failed";
+                return false;
+            }
+            return true;
+        };
+
+        std::thread s1_worker([&] {
+            for (;;) {
+                Stage1Job job;
+                {
+                    std::unique_lock<std::mutex> lk(s1_mu);
+                    s1_cv.wait(lk, [&] { return s1_busy || s1_stop; });
+                    if (s1_stop && !s1_busy) return;
+                    job = s1_job;
+                }
+                std::string lerr;
+                const bool ok = run_stage1_body(job, lerr);
+                {
+                    std::lock_guard<std::mutex> lk(s1_mu);
+                    s1_ok = ok;
+                    if (!ok) s1_err = std::move(lerr);
+                    s1_busy = false;
+                }
+                s1_cv.notify_one();
+            }
+        });
+
+        bool s1_launched = false;
+        auto wait_stage1 = [&]() -> bool {
+            if (!s1_launched) return true;
+            std::unique_lock<std::mutex> lk(s1_mu);
+            s1_cv.wait(lk, [&] { return !s1_busy; });
+            s1_launched = false;
+            if (!s1_ok) {
+                err = s1_err.empty() ? "deepseek41: packed pipeline stage 1 failed" : s1_err;
+                return false;
+            }
+            return true;
+        };
+
+        struct WorkerGuard {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& stop;
+            bool& busy;
+            std::thread& th;
+            PrefillImpl* owner;
+            ~WorkerGuard() {
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return !busy; });
+                    stop = true;
+                }
+                cv.notify_one();
+                if (th.joinable()) th.join();
+                if (owner) owner->sync_streams();
+            }
+        } wguard{s1_mu, s1_cv, s1_stop, s1_busy, s1_worker, this};
+
+        std::vector<int> flushed_batches;
+        auto flush_done_batch = [&](int bm) -> bool {
+            for (const PackedSeg& seg : batches[(size_t) bm].segs)
+                if (seg.seg_done && !seg.seg_done(seg.n_tokens, seg.pos0, err)) return false;
+            return true;
+        };
+        auto batches_share_session = [&](int a, int b) -> bool {
+            for (const PackedSeg& sa : batches[(size_t) a].segs)
+                for (const PackedSeg& sb : batches[(size_t) b].segs)
+                    if (sa.ops[0] == sb.ops[0]) return true;
+            return false;
+        };
+
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, xcut_, false);
+        const int pf = (xcut_ - 1) & 1;
+
+        for (int m = 0; m < M; ++m) {
+            if (m > 0 && batches_share_session(m - 1, m)) {
+                if (!wait_stage1()) return false;
+                for (int bm : flushed_batches)
+                    if (!flush_done_batch(bm)) return false;
+                flushed_batches.clear();
+            }
+
+            const auto& segs = batches[(size_t) m].segs;
+            const auto& seg_off = batch_off[(size_t) m];
+            const int T_m = batch_T[(size_t) m];
+            const int n_segs_m = (int) segs.size();
+
+            std::vector<int32_t> packed_tok((size_t) T_m);
+            for (int s = 0; s < n_segs_m; ++s) {
+                if (segs[(size_t) s].pos0 == 0) {
+                    segs[(size_t) s].hist->clear();
+                    segs[(size_t) s].ops[0]->reset();
+                    segs[(size_t) s].ops[1]->reset();
+                }
+                if ((int64_t) segs[(size_t) s].hist->size() != segs[(size_t) s].pos0) {
+                    err = "positions must be consecutive from 0 (the session keeps one sequence)";
+                    return false;
+                }
+                std::copy_n(segs[(size_t) s].tokens, segs[(size_t) s].n_tokens,
+                            packed_tok.data() + seg_off[(size_t) s]);
+                segs[(size_t) s].hist->insert(segs[(size_t) s].hist->end(), segs[(size_t) s].tokens,
+                                              segs[(size_t) s].tokens + segs[(size_t) s].n_tokens);
+            }
+
+            EngramReads cur;
+            struct CloseCur {
+                PrefillImpl* s;
+                EngramReads* r;
+                ~CloseCur() { s->finish_reads(*r); }
+            } close_cur{this, &cur};
+            if (!en.layers.empty()) {
+                cur.pos0 = -1;
+                cur.T = T_m;
+                cur.set = 0;
+                cur.tickets.assign(en.layers.size(), {});
+                cur.open.assign(en.layers.size(), 1);
+                const int np = en.hash.n_gram - 1;
+                for (size_t k = 0; k < en.layers.size(); ++k) {
+                    std::vector<int32_t> ids((size_t) T_m * (size_t) n_cols);
+                    for (int s = 0; s < n_segs_m; ++s) {
+                        int32_t prev[8] = {0};
+                        const int64_t p0 = segs[(size_t) s].pos0;
+                        for (int j = 0; j < np; ++j) {
+                            const int64_t q = p0 - np + j;
+                            prev[j] = q >= 0 ? (*segs[(size_t) s].hist)[(size_t) q] : 0;
+                        }
+                        engram_hash(en.hash, (int) k, segs[(size_t) s].tokens, segs[(size_t) s].n_tokens, p0,
+                                    p0 == 0 ? nullptr : prev, ids.data() + (size_t) seg_off[(size_t) s] * (size_t) n_cols);
+                    }
+                    std::vector<uint32_t> rows(ids.begin(), ids.end());
+                    cur.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(cur, k));
+                }
+            }
+
+            {
+                core::OnDevice here(dev_[0]);
+                if (s1_launched && cudaStreamWaitEvent(st_[0], ev_handoff_done_, 0) != cudaSuccess) {
+                    err = "deepseek41: packed pipeline wait ev_handoff_done failed";
+                    return false;
+                }
+                const int rows = prefillp::kEmbedRows;
+                float* const emb = host_->embed.data();
+                for (int t0 = 0; t0 < T_m; t0 += rows) {
+                    const int nt = std::min(rows, T_m - t0);
+                    for (int i = 0; i < nt; ++i)
+                        if (!m_.embedding_row(packed_tok[(size_t) (t0 + i)], emb + (size_t) i * n, err)) return false;
+                    if (cudaMemcpyAsync(cd_[0].cur, emb, (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice,
+                                        st_[0]) != cudaSuccess) {
+                        err = "deepseek41: packed pipeline embedding H2D failed";
+                        return false;
+                    }
+                    broadcast_streams(cd_[0].cur, cd_[0].x + (size_t) t0 * kHcMult * n, nt, (int) n, st_[0]);
+                    if (cudaStreamSynchronize(st_[0]) != cudaSuccess) {
+                        err = "deepseek41: packed pipeline embedding sync failed";
+                        return false;
+                    }
+                }
+                if (cd_[0].ffn) cd_[0].ffn->chunk_layers(std::vector<int>((size_t) xcut_, T_m));
+            }
+
+            std::vector<LayerOps::PackedAttnOp> attn_ops0((size_t) n_segs_m), attn_ops1((size_t) n_segs_m);
+            for (int s = 0; s < n_segs_m; ++s) {
+                attn_ops0[(size_t) s] = {segs[(size_t) s].ops[0], segs[(size_t) s].pos0, seg_off[(size_t) s],
+                                         segs[(size_t) s].n_tokens};
+                attn_ops1[(size_t) s] = {segs[(size_t) s].ops[1], segs[(size_t) s].pos0, seg_off[(size_t) s],
+                                         segs[(size_t) s].n_tokens};
+            }
+
+            EngramTiming timing;
+            std::vector<uint8_t> staged(en.layers.size(), 0);
+            const auto next_unstaged = [&]() {
+                for (size_t i : eng_order)
+                    if (!staged[i]) return i;
+                return en.layers.size();
+            };
+            const auto stage_one = [&](size_t k) -> bool {
+                if (!stage_engram(k, 0, T_m, en, n_cols, cur, timing)) return false;
+                staged[k] = 1;
+                return true;
+            };
+            bool held0 = false;
+            const auto stage_ahead = [&](int il) -> bool {
+                const size_t nk = next_unstaged();
+                if (nk >= en.layers.size() || en.layers[nk] == il) return true;
+                if (held0 || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+                if (!stage_one(nk)) return false;
+                held0 = true;
+                return true;
+            };
+
+            float* pre_prev0 = nullptr;
+            {
+                core::OnDevice here(dev_[0]);
+                Card& cd = cd_[0];
+                cudaStream_t st = st_[0];
+                for (int il = 0; il < xcut_; ++il) {
+                    core::progress_beat();
+                    core::progress_at("deepseek41 packed pipeline stage 0: layer", il, T_m);
+                    if (!stage_ahead(il)) {
+                        err = err_.empty() ? "deepseek41: packed pipeline Engram stage_ahead failed" : err_;
+                        return false;
+                    }
+                    for (size_t k = 0; k < en.layers.size(); ++k) {
+                        if (en.layers[k] != il) continue;
+                        if (!staged[k] && !stage_one(k)) {
+                            err = err_.empty() ? "deepseek41: packed pipeline Engram stage failed" : err_;
+                            return false;
+                        }
+                        if (cudaStreamWaitEvent(st, cd.stage_ready, 0) != cudaSuccess) {
+                            err = "deepseek41: packed pipeline wait stage_ready failed";
+                            return false;
+                        }
+                        const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+                        const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+                        if (!kvw || !gw) {
+                            err = "layer " + std::to_string(il) + " has no Engram tensors";
+                            return false;
+                        }
+                        const int in = n_cols * 256;
+                        if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T_m,
+                                                           cd.kv_dev, st)))
+                            for (int t0 = 0; t0 < T_m; t0 += 8) {
+                                const int nc = std::min(8, T_m - t0);
+                                dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n,
+                                          in, (int) (5 * n), nc, st);
+                            }
+                        EngramArgs ea;
+                        ea.n_embd = (int) n;
+                        engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T_m, ea, cd.x, st);
+                        if (cudaEventRecord(cd.stage_free, st) != cudaSuccess) {
+                            err = "deepseek41: packed pipeline record stage_free failed";
+                            return false;
+                        }
+                        held0 = false;
+                        if (!stage_ahead(il)) {
+                            err = err_.empty() ? "deepseek41: packed pipeline Engram stage_ahead failed" : err_;
+                            return false;
+                        }
+                    }
+
+                    for (int s = 0; s < n_segs_m; ++s) {
+                        if (segs[(size_t) s].layer_tap)
+                            segs[(size_t) s].layer_tap(il, cd.x + (size_t) seg_off[(size_t) s] * 4 * n,
+                                                       segs[(size_t) s].n_tokens, st);
+                    }
+                    hc_mixes_prompt(cd.x, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
+                                    wf(il, "hc_attn_base.weight"), T_m, hca, cd.hc_ws, cd.coef_a, st);
+                    if (pre_prev0) {
+                        hc_pre_rms_norm(cd.x, pre_prev0, kHcCoef, wf(il, "attn_norm.weight"), T_m, (int) n, g_.rms_eps,
+                                        nullptr, cd.normed, st);
+                    } else {
+                        hc_pre_first(cd, T_m, n, st);
+                        rms_norm(cd.cur, wf(il, "attn_norm.weight"), T_m, (int) n, g_.rms_eps, cd.normed, st);
+                    }
+                    if (!op_[0]->attention_batch_packed(il, attn_ops0.data(), n_segs_m, T_m, il == 0,
+                                                        cd.normed, cd.attn, (int) n, st, err))
+                        return false;
+                    hc_post(cd.attn, cd.x, cd.coef_a, kHcCoef, T_m, (int) n, cd.x2, st);
+                    float* coef_f = cd.coef_f[il & 1];
+                    hc_mixes_prompt(cd.x2, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                    wf(il, "hc_ffn_base.weight"), T_m, hca, cd.hc_ws, coef_f, st);
+                    hc_pre_rms_norm(cd.x2, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T_m, (int) n, g_.rms_eps,
+                                    nullptr, cd.normed, st);
+                    const float* bias = wf(il, "exp_probs_b.bias");
+                    const float* nx = cd.normed;
+                    route_tokens(m_, il, nx, bias, T_m, ra, cd.rlogits, cd.ids, cd.rw, st, T_m >= 256 && n % 32 == 0);
+                    if (cd.ffn) {
+                        if (!cd.ffn->prepare_routed(il, T_m, cd.ids, st, nx, err)) return false;
+                        if (!cd.ffn->routed(il, T_m, nx, cd.ids, cd.rw, cd.moe, st, err, cd.sh)) return false;
+                    } else {
+                        if (!op_[0]->routed_experts_batch(il, 0, T_m, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err))
+                            return false;
+                        if (!op_[0]->shared_expert_batch(il, 0, T_m, nx, cd.sh, (int) n, st, err)) return false;
+                    }
+                    add(cd.moe, cd.sh, cd.sum, (int) (T_m * n), st);
+                    hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T_m, (int) n, cd.x, st);
+                    pre_prev0 = coef_f;
+                }
+                if (cudaEventRecord(ev_link_, st) != cudaSuccess) {
+                    err = "deepseek41: packed pipeline record ev_link failed";
+                    return false;
+                }
+            }
+
+            if (!wait_stage1()) return false;
+
+            {
+                core::OnDevice here(dev_[1]);
+                const size_t xb = (size_t) T_m * kHcMult * n * sizeof(float);
+                const size_t czb = (size_t) T_m * kHcCoef * sizeof(float);
+                if (cudaStreamWaitEvent(st_[1], ev_link_, 0) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(cd_[1].x, dev_[1], cd_[0].x, dev_[0], xb, st_[1]) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(cd_[1].coef_f[pf], dev_[1], cd_[0].coef_f[pf], dev_[0], czb, st_[1]) !=
+                        cudaSuccess ||
+                    cudaEventRecord(ev_handoff_done_, st_[1]) != cudaSuccess) {
+                    err = "deepseek41: packed pipeline P2P handoff failed";
+                    return false;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(s1_mu);
+                s1_job.m = m;
+                s1_job.T = T_m;
+                s1_job.pre_prev = cd_[1].coef_f[pf];
+                s1_job.attn_ops = std::move(attn_ops1);
+                s1_busy = true;
+            }
+            s1_launched = true;
+            s1_cv.notify_one();
+            flushed_batches.push_back(m);
+        }
+
+        if (!wait_stage1()) return false;
+        {
+            core::OnDevice here(dev_[0]);
+            if (cudaStreamSynchronize(st_[0]) != cudaSuccess) {
+                err = "deepseek41: packed pipeline stage-0 final sync failed";
+                return false;
+            }
+        }
+        wguard.owner = nullptr;
+        for (int bm : flushed_batches)
+            if (!flush_done_batch(bm)) return false;
+
+        const double wall_ms = ms_since(wall_t0, std::chrono::steady_clock::now());
+        basalt::log::info("basalt deepseek41",
+                          "packed pipelined prefill: %d tokens across %d micro-batches (%d sessions) in %.0f ms (%.0f tok/s)",
+                          grand_tokens, M, grand_segs, wall_ms, wall_ms > 0.0 ? (double) grand_tokens * 1000.0 / wall_ms : 0.0);
         rollback.commit = true;
         return true;
     }
@@ -1267,6 +1771,7 @@ private:
     std::vector<cudaEvent_t> ev_;
     cudaEvent_t ev_link_ = nullptr;   // card 0's part, queued to the hand-off (recorded on card 0)
     cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)
+    cudaEvent_t ev_handoff_done_ = nullptr;   // card 1's P2P handoff finished reading cd_[0].x (recorded on card 1)
     float* h_x_ = nullptr;   // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
     float* h_c_ = nullptr;
     std::string err_;
