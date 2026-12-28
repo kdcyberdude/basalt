@@ -781,23 +781,54 @@ void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y,
         (reinterpret_cast<uintptr_t>(packed) & 15) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
         throw std::invalid_argument("native MXFP8 packed MMVQ: null or misaligned pointer");
     const int nb = n_in / 32;
-    const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
-    const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
     const auto s = static_cast<cudaStream_t>(stream);
+    const int sms = device_info(s).sms;
+    const int row_blocks = n_out / kRowsPerBlock;
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* p = static_cast<const uint32_t*>(packed);
-    if (ct == 1) {
-        if (nb >= 48)
-            launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
-        else
-            launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
-    } else if (ct == 2) {
-        if (nb >= 48)
-            launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
-        else
-            launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+    if (nb >= 128 && sms > 0 && row_blocks <= sms / 4) {
+        if (ncols <= 16) {
+            const dim3 grid8((unsigned) (n_out / 8), (unsigned) ((ncols + 7) / 8));
+            launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8, 0, false, true>, grid8, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        } else if (ncols <= 32) {
+            const dim3 grid8((unsigned) (n_out / 8), (unsigned) ((ncols + 15) / 16));
+            launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 8, 0, false, true>, grid8, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        } else {
+            const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 15) / 16));
+            launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16, 0, false, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        }
+    } else if (nb >= 128 && sms > 0 && row_blocks <= sms) {
+        if (ncols <= 32) {
+            const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 15) / 16));
+            launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16, 0, false, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        } else {
+            const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 31) / 32));
+            launch_pdl(mx_mmvq_kernel<46, 4, 32, false, 16, 0, false, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        }
+    } else if (nb >= 128 && ncols > 16) {
+        if (ncols <= 32) {
+            const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 31) / 32));
+            launch_pdl(mx_mmvq_kernel<46, 4, 32, false, 16, 0, false, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        } else {
+            const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 63) / 64));
+            launch_pdl(mx_mmvq_kernel<46, 8, 32, false, 16, 0, false, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        }
     } else {
-        launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
+        const dim3 grid((unsigned) row_blocks, (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+        if (ct == 1) {
+            if (nb >= 48)
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+            else
+                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        } else if (ct == 2) {
+            if (nb >= 48)
+                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, false, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+            else
+                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        } else {
+            launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, false, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_out, ncols);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 packed MMVQ launch: ") + cudaGetErrorString(e));
@@ -813,24 +844,34 @@ void native_mxfp8_mmvq_pair_packed(const void* weights0, const void* weights1, c
         (reinterpret_cast<uintptr_t>(y0) & 3) != 0 || (reinterpret_cast<uintptr_t>(y1) & 3) != 0)
         throw std::invalid_argument("native MXFP8 packed paired MMVQ: null or misaligned pointer");
     const int nb = n_in / 32;
-    const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
-    const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* w0 = static_cast<const uint8_t*>(weights0);
     const auto* w1 = static_cast<const uint8_t*>(weights1);
     const auto* p = static_cast<const uint32_t*>(packed);
-    if (ct == 1) {
-        if (nb >= 48)
-            launch_pdl(mx_mmvq_pair_kernel<46, 1, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
-        else
-            launch_pdl(mx_mmvq_pair_kernel<46, 1, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
-    } else if (ct == 2) {
-        if (nb >= 48)
-            launch_pdl(mx_mmvq_pair_kernel<46, 2, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
-        else
-            launch_pdl(mx_mmvq_pair_kernel<46, 2, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+    if (nb >= 128 && ncols > 16) {
+        if (ncols <= 32) {
+            const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 31) / 32));
+            launch_pdl(mx_mmvq_pair_kernel<46, 4, 32, 16, true>, grid, dim3(1024), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        } else {
+            const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 63) / 64));
+            launch_pdl(mx_mmvq_pair_kernel<46, 8, 32, 16, true>, grid, dim3(1024), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        }
     } else {
-        launch_pdl(mx_mmvq_pair_kernel<46, 4, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
+        const dim3 grid((unsigned) (n_out / kRowsPerBlock), 2u, (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+        if (ct == 1) {
+            if (nb >= 48)
+                launch_pdl(mx_mmvq_pair_kernel<46, 1, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+            else
+                launch_pdl(mx_mmvq_pair_kernel<46, 1, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        } else if (ct == 2) {
+            if (nb >= 48)
+                launch_pdl(mx_mmvq_pair_kernel<46, 2, 16, 16, true>, grid, dim3(512), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+            else
+                launch_pdl(mx_mmvq_pair_kernel<46, 2, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        } else {
+            launch_pdl(mx_mmvq_pair_kernel<46, 4, 8, 16, true>, grid, dim3(256), 0, s, w0, w1, p, y0, y1, n_in, n_out, ncols);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
@@ -870,24 +911,34 @@ void native_mxfp8_mmvq_grouped_packed(const void* weights, const void* packed, f
         (reinterpret_cast<uintptr_t>(packed) & 15) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
         throw std::invalid_argument("native MXFP8 packed grouped MMVQ: null or misaligned pointer");
     const int nb = n_in / 32;
-    const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
-    const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
-                    (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* p = static_cast<const uint32_t*>(packed);
-    if (ct == 1) {
-        if (nb >= 48)
-            launch_pdl(mx_mmvq_grouped_kernel<46, 1, 16, 16, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
-        else
-            launch_pdl(mx_mmvq_grouped_kernel<46, 1, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
-    } else if (ct == 2) {
-        if (nb >= 48)
-            launch_pdl(mx_mmvq_grouped_kernel<46, 2, 16, 16, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
-        else
-            launch_pdl(mx_mmvq_grouped_kernel<46, 2, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+    if (nb >= 128 && ncols > 16) {
+        if (ncols <= 32) {
+            const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups, (unsigned) ((ncols + 31) / 32));
+            launch_pdl(mx_mmvq_grouped_kernel<46, 4, 32, 16, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        } else {
+            const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups, (unsigned) ((ncols + 63) / 64));
+            launch_pdl(mx_mmvq_grouped_kernel<46, 8, 32, 16, true>, grid, dim3(1024), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        }
     } else {
-        launch_pdl(mx_mmvq_grouped_kernel<46, 4, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        const int ct = (ncols <= 8) ? 1 : (ncols <= 16) ? 2 : 4;
+        const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
+                        (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
+        if (ct == 1) {
+            if (nb >= 48)
+                launch_pdl(mx_mmvq_grouped_kernel<46, 1, 16, 16, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+            else
+                launch_pdl(mx_mmvq_grouped_kernel<46, 1, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        } else if (ct == 2) {
+            if (nb >= 48)
+                launch_pdl(mx_mmvq_grouped_kernel<46, 2, 16, 16, true>, grid, dim3(512), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+            else
+                launch_pdl(mx_mmvq_grouped_kernel<46, 2, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        } else {
+            launch_pdl(mx_mmvq_grouped_kernel<46, 4, 8, 16, true>, grid, dim3(256), 0, s, w, p, y, n_in, n_out, n_groups, ncols);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
