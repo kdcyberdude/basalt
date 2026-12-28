@@ -134,15 +134,13 @@ core::policy::PeerSplit ExpertTier::peer_compact_split(OpenProbe& p, const std::
         }
     }
     const double link0 = !card_rates_.empty() ? card_rates_[0].link0 : 0.0;
-    const uint64_t slow_acc_save = (s_.share_max_tokens > 0 && s_.n_embd > 0)
-                                       ? (uint64_t) std::min(s_.share_max_tokens, 8192) * (uint64_t) s_.n_embd * 4ull
-                                       : 0ull;
     std::vector<uint64_t> base_res(eff_room.size(), 0);
     std::vector<uint64_t> fetch_res(eff_room.size(), 0);
     for (size_t c = 0; c < eff_room.size(); ++c) {
         const bool fast_link = (c >= card_rates_.size() || link0 <= 0.0 || card_rates_[c].link1 >= 0.70 * link0);
-        uint64_t pk = peer_prefill_keep(peer_init_room_[c]);
-        if (!fast_link && pk > slow_acc_save) pk -= slow_acc_save;
+        // Keep the peer prefill accumulator reserve on slow x8 peers too (~160 MiB = ~13 slots) so they participate
+        // in STQ peer-side pre-reduction instead of streaming 80+ unreduced P2P chunks over Gen4 x8.
+        const uint64_t pk = peer_prefill_keep(peer_init_room_[c]);
         base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + pk;
         // Multi-peer STQ stripes fetches across fast x16 peers (skipping slow x8 links), so 2 slots per fast peer
         // (>= 10 total) keeps full fetch parallelism while reclaiming ~144-192 MiB/card for permanent peer homes.

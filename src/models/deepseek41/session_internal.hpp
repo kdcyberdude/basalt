@@ -320,9 +320,9 @@ private:
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
-    uint64_t prefill_lend_bytes(int tokens) const;
-    void lend_tiers(uint64_t need_bytes = 0);
+    bool make_prefill_fit(int tokens, std::string& err, bool tight_margin = false);
+    uint64_t prefill_lend_bytes(int tokens, bool tight_margin = false) const;
+    void lend_tiers(uint64_t need_bytes = 0, uint64_t margin_included = prefillp::kMargin);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.

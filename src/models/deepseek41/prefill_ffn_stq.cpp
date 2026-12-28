@@ -67,7 +67,7 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
-                               cudaStream_t st, std::string& err) {
+                               cudaStream_t st, std::string& err, float* shared_out) {
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     struct DrainReads {
         core::FileReads& io;
@@ -412,8 +412,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         planned_slow_order = slow_ids;
 
+        std::vector<size_t> ram_peers = planned_fast_order;
+        for (size_t c : planned_slow_order) {
+            if (msp[c] && msp[c]->has_reduce()) ram_peers.push_back(c);
+        }
         if (!ram_list.empty()) {
-            if (!planned_fast_order.empty()) {
+            if (!ram_peers.empty()) {
                 std::sort(ram_list.begin(), ram_list.end(),
                           [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
                 const double x_bytes = (double) T * (double) n * (x_f16_ != nullptr ? 2.0 : 4.0);
@@ -425,12 +429,17 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     const int hop = (idx == 0) ? 1 : ((idx <= 2) ? 2 : 3);
                     hop_sec[c] = (double) hop * t_hop;
                 }
+                const bool will_2hop = (planned_fast_order.size() + planned_slow_order.size()) >= 3;
+                for (size_t c : planned_slow_order) {
+                    const double link_c = (c < cr.size() && cr[c].link1 > 0.0) ? cr[c].link1 : 13e9;
+                    hop_sec[c] = will_2hop ? (3.0 * t_hop) : (x_bytes / link_c);
+                }
                 std::vector<double> finish_sec(n_mpeers, 0.0);
                 std::vector<double> h2d_sec(n_mpeers, 0.0);
-                for (size_t c : planned_fast_order) finish_sec[c] = hop_sec[c] + local_sec[c];
-                // Compute true main-GPU finish time and H2D time so RAM experts load-balance evenly
-                // between main (e.g. Stage 1 GPU 1 5090) and fast peers (e.g. Stage 1 GPU 2 5090)
-                // instead of dumping 100% of Stage 1's RAM experts onto GPU 2 while GPU 1 sits idle.
+                for (size_t c : ram_peers) finish_sec[c] = hop_sec[c] + local_sec[c];
+                // Compute true main-GPU finish time (including shared_expert overlapped inside routed_stq) and H2D time
+                // so RAM experts load-balance evenly across main + fast peers + reducing slow peers (e.g. Stage 1
+                // GPU 1 + GPU 2 + GPU 6 = 3 independent PCIe H2D links instead of bottlenecking GPU 1!).
                 auto main_exp_sec = [&](int64_t ne) -> double {
                     const auto [hbm, flops] = dev_stq_speed(device_);
                     if (tc_on && ne <= stq_prefill_tc_row_cutoff(device_)) {
@@ -443,6 +452,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     return std::max(t_dq, t_gemm) + 0.30 * std::min(t_dq, t_gemm);
                 };
                 double main_finish_sec = 0.0;
+                if (shared_out) {
+                    const auto [mhbm, mflops] = dev_stq_speed(device_);
+                    (void) mhbm;
+                    main_finish_sec += (flops_per_row * (double) T) / (0.60 * mflops) + 0.35e-3;
+                }
                 for (const ActiveExp& ae : res_small) main_finish_sec += main_exp_sec(ae.ne);
                 for (const ActiveExp& ae : other) main_finish_sec += main_exp_sec(ae.ne);
                 double main_h2d_sec = 0.0;
@@ -451,7 +465,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     int best_c = -1;
                     double best_t = std::max(main_finish_sec + main_exp_sec(ae.ne),
                                              main_h2d_sec + (double) ae.ebytes / main_link);
-                    for (size_t c : planned_fast_order) {
+                    for (size_t c : ram_peers) {
                         const double t_comp = finish_sec[c] + exp_sec(c, ae.ne);
                         const double link_c = (c < cr.size() && cr[c].link1 > 0.0) ? cr[c].link1 : 25e9;
                         const double t_h2d = hop_sec[c] + h2d_sec[c] + (double) ae.ebytes / link_c;
@@ -505,8 +519,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         // 100% with local VRAM compute instead of stalling behind all local experts at the tail. For short/medium
         // chunks (T < 1536) keep all on-peer small experts (ne <= kStqFusedRows) together at the front so
         // StqPeerPrefill executes them in a single batched exl3_expert_grouped_v8 launch!
-        for (size_t idx = 0; idx < planned_fast_order.size(); ++idx) {
-            const size_t c = planned_fast_order[idx];
+        for (size_t idx = 0; idx < ram_peers.size(); ++idx) {
+            const size_t c = ram_peers[idx];
             auto& lst = mpeer_lists[c];
             std::vector<ActiveExp> loc_small, loc, rem_e;
             for (const ActiveExp& ae : lst) {
@@ -523,7 +537,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 for (const ActiveExp& ae : loc_small) mixed.push_back(ae);
                 // Broadcast parents (idx 0, 1) forward x_f16 during the first few local experts; start RAM H2D
                 // after a tiny head lead so copy_st_ never contends with x_f16 P2P forwarding.
-                const size_t lead = (idx <= 1 && loc.size() > 4 && loc_small.empty()) ? 3 : (loc.empty() ? 0 : 1);
+                const bool is_bcast_parent = (idx <= 1 && idx < planned_fast_order.size());
+                const size_t lead = (is_bcast_parent && loc.size() > 4 && loc_small.empty()) ? 3 : (loc.empty() ? 0 : 1);
                 size_t li = 0, ri = 0;
                 while (li < lead && li < loc.size()) mixed.push_back(loc[li++]);
                 const size_t rem_loc = loc.size() - li;
@@ -541,6 +556,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
         }
         for (size_t c : planned_slow_order) {
+            if (msp[c] && msp[c]->has_reduce()) continue;   // already interleaved in ram_peers loop above
             auto& lst = mpeer_lists[c];
             if (T >= 1536 || lst.size() < 2) continue;
             std::vector<ActiveExp> loc_small, rest;
@@ -623,7 +639,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
         }
         for (size_t c : planned_slow_order) {
-            if (!mpeer_lists[c].empty()) active_mpeers.push_back(c);
+            if (mpeer_lists[c].empty()) continue;
+            active_mpeers.push_back(c);
+            if (msp[c]->has_reduce()) {
+                ring_mpeers.push_back(c);
+                for (const ActiveExp& ae : mpeer_lists[c]) ring_rows += ae.ne;
+            }
         }
         int64_t non_ring_rows = 0;
         for (size_t c : active_mpeers) {
@@ -1222,6 +1243,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         cudaEventRecord(dq_free_[d], st);
     }
+    // Run the shared expert on main GPU while peer GPUs finish their experts and P2P ring reduction,
+    // hiding ~2 ms/layer behind peer latency on both Stage 0 and Stage 1 (xq1_/xq2_/gu_ are idle on `st`).
+    if (shared_out && !shared(il, T, x, shared_out, st, err)) return false;
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
         if (!sp->join(st, err)) return false;

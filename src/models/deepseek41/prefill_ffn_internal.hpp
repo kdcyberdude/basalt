@@ -129,7 +129,7 @@ private:
     friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
-                    cudaStream_t st, std::string& err);
+                    cudaStream_t st, std::string& err, float* shared_out = nullptr);
 
     struct Share {
         CpuRows cpu;

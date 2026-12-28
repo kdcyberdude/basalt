@@ -99,7 +99,11 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (stride * prefillp::kFileBanks * prefillp::kFileBatch <= slot_ * host.ring_pieces) file_stride_ = stride;
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
-    max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
+    // All-STQ packs never launch MMQ routed expert batches; their routed GEMM chunks at kStqChunkRows (2048) and
+    // shared_expert uses 3 * kSharedRows * nf floats in gu_, saving ~370 MiB per GPU for resident hot experts.
+    max_rows_ = all_stq_
+                    ? std::max<int64_t>(kStqChunkRows, ((int64_t) kSharedRows * 3 * std::max(g_.n_shared, 1) + 1) / 2)
+                    : prefillp::stage_rows(K, cap_, g_.n_expert);
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -240,10 +244,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             const int open_cap = std::max(cap_, prefillp::kHomeChunk);
             stq_peers_.resize(n_peers);
             int actual_cap = open_cap;
-            const auto& cr = tier_->card_share_rates();
-            const double link0 = !cr.empty() ? cr[0].link0 : 0.0;
             for (size_t c = 0; c < n_peers; ++c) {
-                const bool fast_link = (c >= cr.size() || link0 <= 0.0 || cr[c].link1 >= 0.70 * link0);
                 StqPeerPrefill::Dims dims;
                 dims.main_device = device_;
                 dims.peer_device = tier_->peers()[c]->device();
@@ -253,7 +254,9 @@ bool PrefillFfnImpl::init(std::string& err) {
                 dims.max_rows = (int64_t) open_cap * g_.n_used;
                 dims.max_blob_bytes = max_blob;
                 dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
-                dims.enable_reduce = (tier_->peer_homes() == 0) || (tier_->peer_split().on() && n_peers > 1 && fast_link);
+                // Enable peer-side weighted pre-reduction on slow x8 peers too: cutting x8 return P2P volume ~6x
+                // outweighs the ~13 expert slots reserved for d_acc_ (falls back cleanly if VRAM is tight).
+                dims.enable_reduce = (tier_->peer_homes() == 0) || (tier_->peer_split().on() && n_peers > 1);
                 dims.allow_fp16_x = (x_f16_ != nullptr);
                 auto sp = std::make_shared<StqPeerPrefill>();
                 std::string pe;
@@ -269,11 +272,11 @@ bool PrefillFfnImpl::init(std::string& err) {
                                       dims.peer_device, pe.c_str());
                     continue;
                 }
-                if (sp->fp16_x_only()) {
-                    basalt::log::info("basalt deepseek41",
-                                      "peer STQ prefill on card %d opened in FP16-activation mode (tight peer VRAM)",
-                                      dims.peer_device);
-                }
+                basalt::log::info("basalt deepseek41",
+                                  "peer STQ prefill on card %d opened (cap=%d%s%s)",
+                                  dims.peer_device, dims.max_tokens,
+                                  sp->has_reduce() ? ", +reduce" : "",
+                                  sp->fp16_x_only() ? ", fp16_x" : "");
                 stq_peers_[c] = std::move(sp);
             }
             // Enable peer-to-peer DMA between every pair of opened STQ peer cards for binary broadcast and ring reduce.
@@ -472,10 +475,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
     if (layer_is_exl3(el)) {
         ahead_primed_ = false;
-        if (shared_out && !shared(il, T, x, shared_out, stream, err)) return false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
             return false;
-        return routed_stq(il, T, x, staged && ids_x_f16_ready_, w, out, st, err);
+        return routed_stq(il, T, x, staged && ids_x_f16_ready_, w, out, st, err, shared_out);
     }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     if (L.bytes != el.blob_bytes) {

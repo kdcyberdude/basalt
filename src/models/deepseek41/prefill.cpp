@@ -834,16 +834,20 @@ public:
 
             {
                 core::OnDevice here(dev_[0]);
-                if (s1_launched && cudaStreamWaitEvent(st_[0], ev_handoff_done_, 0) != cudaSuccess) {
-                    err = "deepseek41: packed pipeline wait ev_handoff_done failed";
-                    return false;
-                }
                 const int rows = prefillp::kEmbedRows;
                 float* const emb = host_->embed.data();
+                bool waited_handoff = !s1_launched;
                 for (int t0 = 0; t0 < T_m; t0 += rows) {
                     const int nt = std::min(rows, T_m - t0);
                     for (int i = 0; i < nt; ++i)
                         if (!m_.embedding_row(packed_tok[(size_t) (t0 + i)], emb + (size_t) i * n, err)) return false;
+                    if (!waited_handoff) {
+                        if (cudaStreamWaitEvent(st_[0], ev_handoff_done_, 0) != cudaSuccess) {
+                            err = "deepseek41: packed pipeline wait ev_handoff_done failed";
+                            return false;
+                        }
+                        waited_handoff = true;
+                    }
                     if (cudaMemcpyAsync(cd_[0].cur, emb, (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice,
                                         st_[0]) != cudaSuccess) {
                         err = "deepseek41: packed pipeline embedding H2D failed";

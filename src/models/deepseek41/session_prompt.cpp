@@ -42,7 +42,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens > prefillp::kShortPrompt) {
+            if (!prefill_ && !kept && plan_tokens > prefillp::kShortPrompt) {
                 const uint64_t kv_need = m_.context() > 0
                     ? (m_.context_bytes() * (uint64_t) std::min<int64_t>(r.pos + r.n_tokens, m_.context())) /
                           (uint64_t) m_.context()
@@ -75,7 +75,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     const uint64_t short_need =
                         prefillp::workspace_bytes(m_.prompt_dims(), prefillp::kShortChunk) +
                         prefillp::kShortMargin + (384ull << 20);
-                    lend_tiers(short_need);
+                    lend_tiers(short_need, prefillp::kShortMargin);
                     if (make_prefill_fit(plan_tokens, err)) {
                         // Reusable shared_prefill is now live!
                     } else {
@@ -204,7 +204,7 @@ model::Result Session::prefill_packed(const model::PackedPrefillSeg* segs, int n
     if (use_pipeline) {
         micro_hard_cap = std::min(pack_micro_cap_cfg, full_cap);
         // Closed-form optimal 2-stage pipeline micro-batch count balancing Stage 0/1 bubble against fixed per-pass sweep:
-        // M* = sqrt(T_tot / 600), clamped to [2, n_segs]. Also shrinks workspace cap_ from 8192 -> <= 4096 (half VRAM lending!).
+        // Measured t_stage(T_m) ~= 104ms + 0.145ms * T_m (C0/c1 ~= 717) -> M* = sqrt(T_tot / 600) at cap=4096.
         const int target_m = std::clamp((int) std::llround(std::sqrt((double) total_tokens / 600.0)), 2, n_segs);
         micro_target = std::min(micro_hard_cap, std::max(512, (total_tokens + target_m - 1) / target_m));
         // Estimate maximum micro-batch size keeping whole segments intact whenever <= micro_hard_cap.
@@ -231,21 +231,25 @@ model::Result Session::prefill_packed(const model::PackedPrefillSeg* segs, int n
     }
     if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
     const bool kept = open_prompt_path(plan_tokens);
-    if (!kept && plan_tokens > prefillp::kShortPrompt) {
-        lend_tiers(prefill_lend_bytes(plan_tokens));
+    // In prefill_packed, all sessions' KV caches are backed before make_prefill_fit, so kShortMargin (256 MiB)
+    // is sufficient headroom (leaving ~1.1 GiB / ~100 more hot experts resident in GPU 0/1 VRAM across micro-batches).
+    const bool packed_tight = use_pipeline && !short_prompt_;
+    if (!prefill_ && !kept && plan_tokens > prefillp::kShortPrompt) {
+        lend_tiers(prefill_lend_bytes(plan_tokens, packed_tight),
+                   packed_tight ? prefillp::kShortMargin : prefillp::kMargin);
     }
     for (int i = 0; i < n_segs; ++i) {
         if (!ss[(size_t) i]->ensure_positions(segs[i].pos + segs[i].n_tokens, err))
             return positions_failed(err);
     }
-    if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+    if (!prefill_ && !make_prefill_fit(plan_tokens, err, packed_tight)) {
         err.clear();
         short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(plan_tokens));
-        if (!make_prefill_fit(plan_tokens, err)) {
+        lend_tiers(prefill_lend_bytes(plan_tokens, false), prefillp::kMargin);
+        if (!make_prefill_fit(plan_tokens, err, false)) {
             err.clear();
             lend_tiers();
-            if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+            if (!make_prefill_fit(plan_tokens, err, false)) return prompt_no_room(err);
         }
     }
     if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/false);
@@ -543,7 +547,19 @@ model::Result Session::kv_back(int64_t positions) {
 // which it gives back before the next prompt allocates them again.
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-bool Session::make_prefill_fit(int tokens, std::string& err) {
+namespace {
+// All-STQ PrefillFfnImpl caps max_rows_ to 2048 instead of stage_rows() (16384), saving ~370 MiB of actual VRAM.
+uint64_t all_stq_ffn_savings(const prefillp::Dims& d, int chunk) {
+    if (d.stq_dq_bytes == 0 || d.native_experts) return 0;
+    const uint64_t r_plan = (uint64_t) prefillp::stage_rows(d.n_used, chunk, d.n_expert);
+    constexpr uint64_t r_stq = 2048ull;
+    if (r_plan <= r_stq) return 0;
+    const uint64_t diff = r_plan - r_stq;
+    return diff * ((uint64_t) d.n_embd * 36 / 32 + (uint64_t) d.n_ff_exp * 36 / 32 + (uint64_t) d.n_ff_exp * 8);
+}
+}  // namespace
+
+bool Session::make_prefill_fit(int tokens, std::string& err, bool tight_margin) {
     // One session at a time holds the short-prompt workspace bound to its ops/streams. Rebind the shared
     // Prefill + AttnBatch directly when switching slots so short prompts avoid cudaFree/cudaMalloc churn.
     void*& holder = m_.short_prompt_holder();
@@ -581,12 +597,15 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
-    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+    const uint64_t margin = std::max((beside || tight_margin) ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    int target_c = prefillp::kMaxChunk;
+    while (target_c / 2 >= plan_t && target_c / 2 >= prefillp::kMinChunk) target_c /= 2;
+    const uint64_t stq_saved = all_stq_ffn_savings(d, target_c);
+    prefillp::Fit fit = prefillp::plan_chunk(d, free_b + stq_saved, margin, plan_t);
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
@@ -634,27 +653,38 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     return false;
 }
 
-uint64_t Session::prefill_lend_bytes(int tokens) const {
+uint64_t Session::prefill_lend_bytes(int tokens, bool tight_margin) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     uint64_t need = prefillp::chunk_bytes(d, c, tokens);
+    const uint64_t saved = all_stq_ffn_savings(d, c);
+    need = need > saved ? (need - saved) : 0;
     // Medium chunks past kShortPrompt (2K..8K) also use routed_ahead() when peers exist (wants_ahead): lend
     // ahead_bytes() upfront so they get cross-layer pre-staging + P2P ring-reduce instead of serial routed().
     if (tokens > prefillp::kShortPrompt && (int64_t) std::min(c, tokens) * d.n_used < prefillp::kAheadPairs)
         need += prefillp::ahead_bytes(d);
-    return need + prefillp::kMargin + (256ull << 20);
+    const uint64_t base_margin = tight_margin ? prefillp::kShortMargin : prefillp::kMargin;
+    const uint64_t pad = tight_margin ? (128ull << 20) : (256ull << 20);
+    return need + base_margin + pad;
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
 // When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
 // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
-void Session::lend_tiers(uint64_t need_bytes) {
+void Session::lend_tiers(uint64_t need_bytes, uint64_t margin_included) {
     std::string te;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+            if (need_bytes > 0 && t->partial_lend()) {
+                // ExpertTier::lend(target) guarantees free_b >= target + free_floor_. Since `need_bytes` already
+                // includes `margin_included` (kMargin or kShortMargin) and make_prefill_fit checks max(margin, floor),
+                // subtract min(free_floor_, margin_included) so the margin is not double-counted against resident slots.
+                const uint64_t ded = std::min(t->free_floor(), margin_included);
+                const uint64_t target = need_bytes > ded ? (need_bytes - ded) : 1ull;
+                if (t->lend(target)) continue;
+            }
             t->lend_all();
         }
     }
