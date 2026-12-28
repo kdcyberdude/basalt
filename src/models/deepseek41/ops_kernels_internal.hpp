@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -40,7 +41,7 @@ namespace basalt::models::deepseek41 {
 namespace ops_kernels_detail {
 
 constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
-constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
+constexpr uint64_t kStqModuleRoom = 6ull << 27; // STQ/EXL3 module + multi-session decode-graph headroom on GPU 0
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
 struct ExpertPlan {
     unsigned long long ptr[8];
@@ -48,6 +49,7 @@ struct ExpertPlan {
     int32_t ng[4];
     int32_t dst[8];
     int32_t tok[8];
+    int32_t eid[8];
 };
 
 // Entries of a window's lookup: a batch window's rows, at most kMaxK routed experts each.
@@ -134,8 +136,9 @@ struct CardScratch {
     float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
     bool experts = false;
-    bool has_exl3 = false, has_gguf = false, has_v8 = false;
+    bool has_exl3 = false, has_gguf = false, has_v8 = false, has_v8_dev = false;
     void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
+    kernels::Exl3ExpertDesc* d_v8_descs = nullptr;
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
@@ -368,6 +371,8 @@ private:
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_xf32_ = nullptr, *ex_scr_ = nullptr;
     void* ex_plan2_ = nullptr;
+    const kernels::Exl3ExpertDesc* d_v8_descs_ = nullptr;
+    bool has_v8_dev_ = false;
     float* ex_rows_ = nullptr;
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;

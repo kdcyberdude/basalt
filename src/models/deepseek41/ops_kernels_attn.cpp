@@ -309,6 +309,46 @@ bool KernelOps::ensure_staging(std::string& err) {
         if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
             !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
             return oom(err);
+        if (c.has_exl3 && c.has_v8 && g_.n_layers > 0 && g_.n_expert > 0) {
+            bool all_pair1 = true;
+            for (int il = 0; il < g_.n_layers && all_pair1; ++il) {
+                const ExpertLayer& el = m_.pack().experts[(size_t) il];
+                if (!layer_is_exl3(el) || !el.has_per_expert()) { all_pair1 = false; break; }
+                for (int e = 0; e < g_.n_expert; ++e) {
+                    const int gt = el.gu_type_of(e), dt = el.d_type_of(e);
+                    if (!kernels::cpu::stq_pair_supported(gt) || !kernels::cpu::stq_pair_supported(dt) ||
+                        !kernels::exl3_expert_supported(gt, dt, g_.n_embd, g_.n_ff_exp)) {
+                        all_pair1 = false;
+                        break;
+                    }
+                }
+            }
+            if (all_pair1) {
+                std::vector<kernels::Exl3ExpertDesc> descs((size_t) g_.n_layers * (size_t) g_.n_expert);
+                for (int il = 0; il < g_.n_layers; ++il) {
+                    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+                    for (int e = 0; e < g_.n_expert; ++e) {
+                        descs[(size_t) il * (size_t) g_.n_expert + (size_t) e] =
+                            kernels::exl3_expert_desc_pair1(el.gu_type_of(e), el.d_type_of(e), g_.n_embd, g_.n_ff_exp);
+                    }
+                }
+                const size_t dbytes = descs.size() * sizeof(kernels::Exl3ExpertDesc);
+                if (c.alloc((void**) &c.d_v8_descs, dbytes) &&
+                    cudaMemcpy(c.d_v8_descs, descs.data(), dbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    c.has_v8_dev = true;
+                    // Preload v8_dev cubins (both rows and band_pair grids) before any CUDA graph capture on this device.
+                    ExpertPlan* dp = (ExpertPlan*) c.ex_plan;
+                    kernels::PdlScope pdl(true);
+                    kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, c.d_v8_descs, dp->eid, dp->ptr, dp->start,
+                                                        dp->ng, dp->dst, dp->tok, 1, 1, (const float*) c.ex_xf32,
+                                                        c.ex_scr, c.ex_rows, nullptr, 1, 0.f);
+                    kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, c.d_v8_descs, dp->eid, dp->ptr, dp->start,
+                                                        dp->ng, dp->dst, dp->tok, 4, 4, (const float*) c.ex_xf32,
+                                                        c.ex_scr, c.ex_rows, nullptr, 4, 0.f);
+                    (void) cudaStreamSynchronize(nullptr);
+                }
+            }
+        }
         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
@@ -335,6 +375,8 @@ bool KernelOps::ensure_staging(std::string& err) {
     ex_rows_ = sc_->ex_rows;
     ex_plan_ = sc_->ex_plan;
     ex_plan2_ = sc_->ex_plan2;
+    d_v8_descs_ = sc_->d_v8_descs;
+    has_v8_dev_ = sc_->has_v8_dev;
     h_plan_ = sc_->h_plan;
     d_plan_host_ = sc_->d_plan_host;
     h_ids_ = sc_->h_ids;

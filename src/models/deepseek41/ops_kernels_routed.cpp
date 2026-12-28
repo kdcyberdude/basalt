@@ -198,8 +198,55 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                                                reinterpret_cast<const int32_t*>(dp + off_tok), ng, ne, act_buf, ex_scr_,
                                                ex_rows_, stream);
     };
-    // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
+    // Bundled v8 EXL3/PAIR1 dispatch: device-descriptor v8_dev (1 launch/stage, 0 host rate-bucketing) when all
+    // experts are PAIR1, falling back to host-bucketed v8 for mixed/non-PAIR1 EXL3 packs.
     const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
+        if (has_v8_dev_ && d_v8_descs_ != nullptr) {
+            unsigned long long ptr[core::ExpertTier::kMaxK];
+            int32_t gstart[core::ExpertTier::kMaxK + 1];
+            int32_t dst[kLookupK], tok_i[kLookupK];
+            int ng = 0, ne = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                ptr[ng] = (unsigned long long) lk.dev[i];
+                gstart[ng] = ne;
+                for (int j = start[i]; j < start[i + 1]; ++j) {
+                    dst[ne] = row[j];
+                    tok_i[ne] = tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            if (ng == 0) return true;
+            gstart[ng] = ne;
+            const int n_ids = T * K;
+            // Pack [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | eid(T*K)].
+            constexpr size_t kMaxV8DevWords = 3 * core::ExpertTier::kMaxK + 3 * kLookupK + 4;
+            static_assert(kMaxV8DevWords * 4 <= (size_t) kMaxPlanBuckets * kPlanSlotBytes, "packed v8_dev plan fits ex_plan");
+            uint32_t words[kMaxV8DevWords];
+            const int off_start = 2 * ng;
+            const int off_ng = off_start + ng + 1;
+            const int off_dst = off_ng + 1;
+            const int off_tok = off_dst + ne;
+            const int off_eid = off_tok + ne;
+            const int total_words = off_eid + n_ids;
+            std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+            std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+            words[off_ng] = (uint32_t) ng;
+            std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+            std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+            std::memcpy(words + off_eid, h_ids_, (size_t) n_ids * 4);
+            put_words(words, dev_plan_base, total_words, stream);
+            auto* dp = (uint32_t*) dev_plan_base;
+            kernels::PdlScope pdl(true);
+            kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, d_v8_descs_ + (size_t) il * (size_t) g_.n_expert,
+                                                (const int32_t*) (dp + off_eid), (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                                ng, ne, (const float*) act_buf, ex_scr_, ex_rows_, stream, ng,
+                                                g_.clamp_exp[(size_t) il]);
+            return true;
+        }
         unsigned long long ptr[core::ExpertTier::kMaxK];
         int32_t gstart[core::ExpertTier::kMaxK + 1];
         int32_t dst[kLookupK], tok_i[kLookupK];
@@ -599,7 +646,75 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
 
     // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
     // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
-    if (per_expert) {
+    if (per_expert && layer_is_exl3(el) && has_v8_dev_ && d_v8_descs_ != nullptr) {
+        const auto make_plan_v8 = [&](ExpertPlan& pl, bool fetched) {
+            for (int k = 0; k < K; ++k) pl.eid[k] = lk.experts[k];
+            int m = 0;
+            for (int k = 0; k < K; ++k) {
+                if (!lk.dev[k] || lk.fetched[k] != fetched) continue;
+                pl.ptr[m] = (unsigned long long) lk.dev[k];
+                pl.start[m] = m;
+                pl.dst[m] = k;
+                pl.tok[m] = 0;
+                ++m;
+            }
+            pl.start[m] = m;
+            pl.ng[0] = m;
+            return m;
+        };
+        const kernels::Exl3ExpertDesc* layer_descs = d_v8_descs_ + (size_t) il * (size_t) g_.n_expert;
+        const int nhits = make_plan_v8(*h_plan_, false);
+        const auto gpu_share_v8 = [&] {
+            copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
+            ExpertPlan* dp = (ExpertPlan*) ex_plan_;
+            kernels::PdlScope pdl(true);
+            kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, layer_descs, dp->eid, dp->ptr, dp->start, dp->ng,
+                                                dp->dst, dp->tok, nhits, nhits, (const float*) act_buf, ex_scr_, ex_rows_,
+                                                stream, nhits, g_.clamp_exp[(size_t) il]);
+        };
+        if (shared_out && nhits) {
+            cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
+            if (!exec) {
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                    err = "deepseek41: cannot capture a layer's STQ experts";
+                    return false;
+                }
+                gpu_share_v8();
+                const cudaError_t ce = cudaStreamEndCapture(st, &g);
+                const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
+                if (g) cudaGraphDestroy(g);
+                if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {
+                    (void) cudaGetLastError();
+                    exec = nullptr;
+                    gpu_share_v8();
+                } else if (ci != cudaSuccess) {
+                    err = std::string("deepseek41: capturing a layer's STQ experts: ") + cudaGetErrorString(ci);
+                    return false;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            if (exec && core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
+                err = "deepseek41: launching a layer's STQ experts failed";
+                return false;
+            }
+        } else if (!shared_out && nhits) {
+            std::atomic_thread_fence(std::memory_order_release);
+            gpu_share_v8();
+        }
+        if (n_fetched) {
+            ExpertPlan plan2{};
+            make_plan_v8(plan2, true);
+            if (!tier_->await_fetch(st, err)) return false;
+            put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
+            ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
+            kernels::PdlScope pdl(true);
+            kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, layer_descs, dp->eid, dp->ptr, dp->start, dp->ng,
+                                                dp->dst, dp->tok, n_fetched, n_fetched, (const float*) act_buf, ex_scr_,
+                                                ex_rows_, stream, n_fetched, g_.clamp_exp[(size_t) il]);
+            tier_->release_fetch(st);
+        }
+    } else if (per_expert) {
         const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
             if (layer_is_exl3(el)) {
                 unsigned long long ptr[kMaxK];
