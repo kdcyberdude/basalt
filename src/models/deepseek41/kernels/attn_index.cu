@@ -461,6 +461,20 @@ void indexer_batch_rank(const IndexerArgs& a, const IdxBatchSegs& segs, const fl
 
 void gemm_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
     if (n_tokens < 1 || in % kGemmK) throw std::invalid_argument("gemm_bf16: bad shape");
+    if (n_tokens <= 68) {
+        cudaStream_t s = as_stream(stream);
+        if (n_tokens == 1) {
+            gemm_bf16_decode_kernel<1><<<dim3(out, 1), 128, 0, s>>>(w, x, n_tokens, in, out, y);
+        } else if (n_tokens <= 4 || out <= 64) {
+            gemm_bf16_decode_kernel<4><<<dim3(out, (n_tokens + 3) / 4), 128, 0, s>>>(w, x, n_tokens, in, out, y);
+        } else if (n_tokens <= 8) {
+            gemm_bf16_decode_kernel<8><<<dim3(out, (n_tokens + 7) / 8), 128, 0, s>>>(w, x, n_tokens, in, out, y);
+        } else {
+            gemm_bf16_decode_kernel<16><<<dim3(out, (n_tokens + 15) / 16), 128, 0, s>>>(w, x, n_tokens, in, out, y);
+        }
+        check_launch("gemm_bf16_decode");
+        return;
+    }
     if (out == kIdxHeads) {
         static_assert(kIdxHeads == 32);
         // Flatten both column tiles into grid.x so a million rows cannot overflow grid.y.

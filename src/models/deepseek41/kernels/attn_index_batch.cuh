@@ -190,6 +190,73 @@ __global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __res
     index_weights_stage(w, x, T, in, y, blockIdx.x, threadIdx.x);
 }
 
+// High-occupancy FP32-accumulating BF16 GEMM for decode/small-batch shapes (n_tokens <= 68):
+// 1 output row per block (grid.x = out), CT tokens per block (grid.y = ceil(T / CT)), 128 threads (4 warps)
+// striding K by 1024 (8 elements/thread via uint4 BF16 + 2x float4 FP32 = full 128-byte coalesced cache lines).
+// Every (t, o) accumulates K in the exact same deterministic 128-thread order independent of CT, T, t, out, or o,
+// preserving 0-ULP bitwise position-independence and exact IEEE-754 FP32 accuracy (rms_rel ~ 1e-7).
+template <int CT>
+__global__ void __launch_bounds__(128) gemm_bf16_decode_kernel(const uint16_t* __restrict__ w,
+                                                               const float* __restrict__ x, int T, int in, int out,
+                                                               float* __restrict__ y) {
+    const int o = (int) blockIdx.x;
+    const int t0 = (int) blockIdx.y * CT;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (o >= out) return;
+    const uint16_t* const wr = w + (size_t) o * (size_t) in;
+    float acc[CT];
+#pragma unroll
+    for (int c = 0; c < CT; ++c) acc[c] = 0.f;
+    for (int k = tid * 8; k < in; k += 128 * 8) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(wr + k);
+        const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+        const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&raw.z);
+        const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&raw.w);
+        const float2 w0 = __bfloat1622float2(b0);
+        const float2 w1 = __bfloat1622float2(b1);
+        const float2 w2 = __bfloat1622float2(b2);
+        const float2 w3 = __bfloat1622float2(b3);
+#pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            const int t = t0 + c;
+            if (t >= T) break;
+            const float* const xr = x + (size_t) t * (size_t) in + k;
+            const float4 x0 = *reinterpret_cast<const float4*>(xr);
+            const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+            float a = acc[c];
+            a = fmaf(x0.x, w0.x, a);
+            a = fmaf(x0.y, w0.y, a);
+            a = fmaf(x0.z, w1.x, a);
+            a = fmaf(x0.w, w1.y, a);
+            a = fmaf(x1.x, w2.x, a);
+            a = fmaf(x1.y, w2.y, a);
+            a = fmaf(x1.z, w3.x, a);
+            a = fmaf(x1.w, w3.y, a);
+            acc[c] = a;
+        }
+    }
+    __shared__ float smem[CT][4];
+#pragma unroll
+    for (int c = 0; c < CT; ++c) {
+        if (t0 + c >= T) break;
+        float v = acc[c];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) smem[c][warp] = v;
+    }
+    __syncthreads();
+    if (tid < CT) {
+        const int t = t0 + tid;
+        if (t < T) {
+            const float sum = (smem[tid][0] + smem[tid][1]) + (smem[tid][2] + smem[tid][3]);
+            y[(size_t) t * (size_t) out + (size_t) o] = sum;
+        }
+    }
+}
+
 // A row of blockDim.x 16-byte words per block.
 __global__ void window_copy_kernel(const uint4* __restrict__ ring, uint4* __restrict__ stage, int stage_cap, int64_t p_lo) {
     const int words = blockDim.x;
