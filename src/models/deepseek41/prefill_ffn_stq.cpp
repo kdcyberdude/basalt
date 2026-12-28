@@ -428,11 +428,29 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 std::vector<double> finish_sec(n_mpeers, 0.0);
                 std::vector<double> h2d_sec(n_mpeers, 0.0);
                 for (size_t c : planned_fast_order) finish_sec[c] = hop_sec[c] + local_sec[c];
-                const uint64_t main_cap_bytes = (x_f16_ != nullptr && planned_fast_order.size() >= 2) ? 0 : (128ull << 20);
-                uint64_t main_ram_bytes = 0;
+                // Compute true main-GPU finish time and H2D time so RAM experts load-balance evenly
+                // between main (e.g. Stage 1 GPU 1 5090) and fast peers (e.g. Stage 1 GPU 2 5090)
+                // instead of dumping 100% of Stage 1's RAM experts onto GPU 2 while GPU 1 sits idle.
+                auto main_exp_sec = [&](int64_t ne) -> double {
+                    const auto [hbm, flops] = dev_stq_speed(device_);
+                    if (tc_on && ne <= stq_prefill_tc_row_cutoff(device_)) {
+                        const double t_base = dq_bytes_comp / hbm + 35e-6;
+                        const double t_gemm = (flops_per_row * (double) ne) / (0.68 * flops);
+                        return std::max(t_base, t_gemm) + 0.15 * std::min(t_base, t_gemm);
+                    }
+                    const double t_dq = dq_bytes_fp16 / hbm;
+                    const double t_gemm = (flops_per_row * (double) ne) / flops;
+                    return std::max(t_dq, t_gemm) + 0.30 * std::min(t_dq, t_gemm);
+                };
+                double main_finish_sec = 0.0;
+                for (const ActiveExp& ae : res_small) main_finish_sec += main_exp_sec(ae.ne);
+                for (const ActiveExp& ae : other) main_finish_sec += main_exp_sec(ae.ne);
+                double main_h2d_sec = 0.0;
+                const double main_link = (link0 > 0.0) ? link0 : 25e9;
                 for (const ActiveExp& ae : ram_list) {
                     int best_c = -1;
-                    double best_t = 1e30;
+                    double best_t = std::max(main_finish_sec + main_exp_sec(ae.ne),
+                                             main_h2d_sec + (double) ae.ebytes / main_link);
                     for (size_t c : planned_fast_order) {
                         const double t_comp = finish_sec[c] + exp_sec(c, ae.ne);
                         const double link_c = (c < cr.size() && cr[c].link1 > 0.0) ? cr[c].link1 : 25e9;
@@ -443,7 +461,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                             best_c = (int) c;
                         }
                     }
-                    if (best_c >= 0 && (main_ram_bytes >= main_cap_bytes || x_f16_ != nullptr)) {
+                    if (best_c >= 0) {
                         const size_t bc = (size_t) best_c;
                         mpeer_lists[bc].push_back(ae);
                         finish_sec[bc] += exp_sec(bc, ae.ne);
@@ -451,13 +469,37 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                         h2d_sec[bc] += (double) ae.ebytes / link_c;
                     } else {
                         other.push_back(ae);
-                        main_ram_bytes += ae.ebytes;
+                        main_finish_sec += main_exp_sec(ae.ne);
+                        main_h2d_sec += (double) ae.ebytes / main_link;
                     }
                 }
             } else {
                 other.insert(other.end(), ram_list.begin(), ram_list.end());
             }
             ram_list.clear();
+        }
+        // Interleave RAM experts (!src.dev) evenly across main GPU's local VRAM experts in `other`
+        // so `copy_` RAM H2D overlaps 100% with local VRAM compute on Stage 1 (GPU 1) & Stage 0 (GPU 0).
+        if (other.size() >= 2) {
+            std::vector<ActiveExp> loc, rem_e;
+            for (const ActiveExp& ae : other) {
+                if (ae.src.dev) loc.push_back(ae);
+                else rem_e.push_back(ae);
+            }
+            if (!loc.empty() && !rem_e.empty()) {
+                std::vector<ActiveExp> mixed;
+                mixed.reserve(other.size());
+                size_t li = 0, ri = 0;
+                const size_t n_loc = loc.size(), n_rem = rem_e.size();
+                while (li < n_loc || ri < n_rem) {
+                    if (ri < n_rem && (li >= n_loc || li * n_rem >= ri * n_loc)) {
+                        mixed.push_back(rem_e[ri++]);
+                    } else {
+                        mixed.push_back(loc[li++]);
+                    }
+                }
+                other.swap(mixed);
+            }
         }
         // Interleave RAM experts (!src.peer) evenly across each peer's local experts so copy_st_ RAM H2D overlaps
         // 100% with local VRAM compute instead of stalling behind all local experts at the tail. For short/medium

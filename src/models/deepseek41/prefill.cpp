@@ -218,6 +218,314 @@ public:
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
     }
+
+    bool run_packed(const PackedSeg* segs, int n_segs, std::string& err) override {
+        cancel_ahead();
+        cut_ = 0;
+        left_rows_ = false;
+        err_.clear();
+        if (n_segs < 1) return true;
+        int T_tot = 0;
+        std::vector<int> seg_off((size_t) n_segs, 0);
+        std::vector<size_t> hist_before((size_t) n_segs, 0);
+        for (int s = 0; s < n_segs; ++s) {
+            if (!segs[s].tokens || !segs[s].hist || segs[s].n_tokens < 1 || !segs[s].ops[0] ||
+                (nc_ > 1 && !segs[s].ops[1])) {
+                err = "deepseek41: invalid packed prefill segment";
+                return false;
+            }
+            if (segs[s].pos0 == 0) {
+                segs[s].hist->clear();
+                for (int c = 0; c < nc_; ++c) segs[s].ops[c]->reset();
+            }
+            if ((int64_t) segs[s].hist->size() != segs[s].pos0) {
+                err = "positions must be consecutive from 0 (the session keeps one sequence)";
+                return false;
+            }
+            seg_off[(size_t) s] = T_tot;
+            hist_before[(size_t) s] = segs[s].hist->size();
+            T_tot += segs[s].n_tokens;
+        }
+        if (T_tot > cap_) {
+            err = "deepseek41: packed prefill tokens exceed workspace capacity";
+            return false;
+        }
+        struct MultiHistRollback {
+            const PackedSeg* segs;
+            int n_segs;
+            const std::vector<size_t>& before;
+            bool commit = false;
+            ~MultiHistRollback() {
+                if (!commit)
+                    for (int s = 0; s < n_segs; ++s) segs[s].hist->resize(before[(size_t) s]);
+            }
+        } rollback{segs, n_segs, hist_before, false};
+
+        const size_t n = (size_t) g_.n_embd;
+        std::vector<int32_t> packed_tok((size_t) T_tot);
+        for (int s = 0; s < n_segs; ++s) {
+            std::copy_n(segs[s].tokens, segs[s].n_tokens, packed_tok.data() + seg_off[(size_t) s]);
+            segs[s].hist->insert(segs[s].hist->end(), segs[s].tokens, segs[s].tokens + segs[s].n_tokens);
+        }
+
+        // Upload token embeddings for all T_tot packed tokens into cd_[0].x.
+        {
+            core::OnDevice here(dev_[0]);
+            const int rows = prefillp::kEmbedRows;
+            float* const emb = host_->embed.data();
+            for (int t0 = 0; t0 < T_tot; t0 += rows) {
+                const int nt = std::min(rows, T_tot - t0);
+                for (int i = 0; i < nt; ++i) {
+                    if (!m_.embedding_row(packed_tok[(size_t) (t0 + i)], emb + (size_t) i * n, err)) return false;
+                }
+                if (cudaMemcpyAsync(cd_[0].cur, emb, (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]) != cudaSuccess) {
+                    err = "deepseek41: packed embedding H2D failed";
+                    return false;
+                }
+                broadcast_streams(cd_[0].cur, cd_[0].x + (size_t) t0 * kHcMult * n, nt, (int) n, st_[0]);
+                if (cudaStreamSynchronize(st_[0]) != cudaSuccess) {
+                    err = "deepseek41: packed embedding sync failed";
+                    return false;
+                }
+            }
+        }
+
+        // Issue Engram reads with strictly isolated per-segment n-gram hashes (never crossing segment boundaries).
+        const EngramInfo& en = m_.pack().engram;
+        const int n_cols = en.hash.n_cols();
+        EngramReads cur;
+        struct Close {
+            PrefillImpl* s;
+            EngramReads* r;
+            ~Close() { s->finish_reads(*r); }
+        } close_reads{this, &cur};
+        if (!en.layers.empty()) {
+            cur.pos0 = -1;
+            cur.T = T_tot;
+            cur.set = 0;
+            cur.tickets.assign(en.layers.size(), {});
+            cur.open.assign(en.layers.size(), 1);
+            const int np = en.hash.n_gram - 1;
+            for (size_t k = 0; k < en.layers.size(); ++k) {
+                std::vector<int32_t> ids((size_t) T_tot * (size_t) n_cols);
+                for (int s = 0; s < n_segs; ++s) {
+                    int32_t prev[8] = {0};
+                    const int64_t p0 = segs[s].pos0;
+                    for (int j = 0; j < np; ++j) {
+                        const int64_t q = p0 - np + j;
+                        prev[j] = q >= 0 ? (*segs[s].hist)[(size_t) q] : 0;
+                    }
+                    engram_hash(en.hash, (int) k, segs[s].tokens, segs[s].n_tokens, p0, p0 == 0 ? nullptr : prev,
+                                ids.data() + (size_t) seg_off[(size_t) s] * (size_t) n_cols);
+                }
+                std::vector<uint32_t> rows(ids.begin(), ids.end());
+                cur.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(cur, k));
+            }
+        }
+
+        const int n_run = g_.n_layers;
+        const int n_ffn = g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+        {
+            std::vector<int> layer_tokens((size_t) n_ffn, T_tot);
+            const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
+            if (cd_[0].ffn && n0 > 0)
+                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
+            if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
+                cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
+        }
+
+        std::vector<LayerOps::PackedAttnOp> attn_ops[2];
+        for (int c = 0; c < nc_; ++c) {
+            attn_ops[c].resize((size_t) n_segs);
+            for (int s = 0; s < n_segs; ++s) {
+                attn_ops[c][(size_t) s].ops = segs[s].ops[c];
+                attn_ops[c][(size_t) s].pos0 = segs[s].pos0;
+                attn_ops[c][(size_t) s].offset = seg_off[(size_t) s];
+                attn_ops[c][(size_t) s].n_tokens = segs[s].n_tokens;
+            }
+        }
+
+        EngramTiming timing;
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, false);
+        std::vector<uint8_t> staged(en.layers.size(), 0);
+        const auto next_unstaged = [&]() {
+            for (size_t i : eng_order)
+                if (!staged[i]) return i;
+            return en.layers.size();
+        };
+        const auto stage_one = [&](size_t k) -> bool {
+            if (!stage_engram(k, m_.card_of(en.layers[k]), T_tot, en, n_cols, cur, timing)) return false;
+            staged[k] = 1;
+            return true;
+        };
+        bool held[2] = {false, false};
+        const auto stage_ahead = [&](int il) -> bool {
+            const size_t nk = next_unstaged();
+            if (nk >= en.layers.size() || en.layers[nk] == il) return true;
+            const int c = m_.card_of(en.layers[nk]);
+            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (!stage_one(nk)) return false;
+            held[c] = true;
+            return true;
+        };
+
+        float* pre_prev = nullptr;
+        HcArgs hca;
+        hca.n_embd = (int) n;
+        hca.rms_eps = 1e-20f;
+        hca.hc_eps = g_.hc_eps;
+        hca.sinkhorn_iters = g_.sinkhorn_iters;
+        RouterArgs ra;
+        ra.n_expert = g_.n_expert;
+        ra.n_embd = (int) n;
+        ra.k = g_.n_used;
+        ra.weight_scale = g_.weight_scale;
+        const int K = g_.n_used;
+
+        struct DrainOnFailure {
+            PrefillImpl* owner;
+            ~DrainOnFailure() { if (owner) owner->sync_streams(); }
+        } drain{this};
+
+        {
+            core::OnDevice here(dev_[0]);
+            cudaEventRecord(ev_.back(), st_[0]);
+        }
+
+        for (int il = 0; il < n_run; ++il) {
+            core::progress_beat();
+            core::progress_at("deepseek41 packed prefill: submitting layer", il, T_tot);
+            const int card = m_.card_of(il);
+            core::OnDevice here(dev_[(size_t) card]);
+            Card& cd = cd_[(size_t) card];
+            cudaStream_t st = st_[(size_t) card];
+            if (nc_ > 1 && il == xcut_ && !hand_off(T_tot, pre_prev)) {
+                err = err_.empty() ? "deepseek41: packed prefill hand_off failed" : err_;
+                return false;
+            }
+            if (!stage_ahead(il)) {
+                err = err_.empty() ? "deepseek41: packed prefill Engram stage_ahead failed" : err_;
+                return false;
+            }
+            for (size_t k = 0; k < en.layers.size(); ++k) {
+                if (en.layers[k] != il) continue;
+                if (!staged[k] && !stage_one(k)) {
+                    err = err_.empty() ? "deepseek41: packed prefill Engram stage failed" : err_;
+                    return false;
+                }
+                cudaEventRecord(cd.wait_ev[2 * k], st);
+                if (cudaStreamWaitEvent(st, cd.stage_ready, 0) != cudaSuccess) {
+                    err = "deepseek41: packed prefill wait stage_ready failed";
+                    return false;
+                }
+                cudaEventRecord(cd.wait_ev[2 * k + 1], st);
+                const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+                const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+                if (!kvw || !gw) {
+                    err = "layer " + std::to_string(il) + " has no Engram tensors";
+                    return false;
+                }
+                const int in = n_cols * 256;
+                if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T_tot, cd.kv_dev, st)))
+                    for (int t0 = 0; t0 < T_tot; t0 += 8) {
+                        const int nc = std::min(8, T_tot - t0);
+                        dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
+                                  (int) (5 * n), nc, st);
+                    }
+                EngramArgs ea;
+                ea.n_embd = (int) n;
+                engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T_tot, ea, cd.x, st);
+                if (cudaEventRecord(cd.stage_free, st) != cudaSuccess) {
+                    err = "deepseek41: packed prefill record stage_free failed";
+                    return false;
+                }
+                held[card] = false;
+                if (!stage_ahead(il)) {
+                    err = err_.empty() ? "deepseek41: packed prefill Engram stage_ahead failed" : err_;
+                    return false;
+                }
+            }
+
+            if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, T_tot, err)) return false;
+            for (int s = 0; s < n_segs; ++s) {
+                if (segs[s].layer_tap)
+                    segs[s].layer_tap(il, cd.x + (size_t) seg_off[(size_t) s] * 4 * n, segs[s].n_tokens, st);
+            }
+            hc_mixes_prompt(cd.x, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
+                            wf(il, "hc_attn_base.weight"), T_tot, hca, cd.hc_ws, cd.coef_a, st);
+            if (pre_prev) {
+                hc_pre_rms_norm(cd.x, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T_tot, (int) n, g_.rms_eps,
+                                nullptr, cd.normed, st);
+            } else {
+                hc_pre_first(cd, T_tot, n, st);
+                rms_norm(cd.cur, wf(il, "attn_norm.weight"), T_tot, (int) n, g_.rms_eps, cd.normed, st);
+            }
+            cudaEventRecord(ev_[(size_t) il * 3], st);
+            const bool upload_pos = (il == 0) || (nc_ > 1 && il == xcut_);
+            if (!op_[card]->attention_batch_packed(il, attn_ops[card].data(), n_segs, T_tot, upload_pos,
+                                                   cd.normed, cd.attn, (int) n, st, err))
+                return false;
+            cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+            if (il < n_ffn) {
+                hc_post(cd.attn, cd.x, cd.coef_a, kHcCoef, T_tot, (int) n, cd.x2, st);
+                float* coef_f = cd.coef_f[il & 1];
+                hc_mixes_prompt(cd.x2, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                wf(il, "hc_ffn_base.weight"), T_tot, hca, cd.hc_ws, coef_f, st);
+                hc_pre_rms_norm(cd.x2, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T_tot, (int) n, g_.rms_eps,
+                                nullptr, cd.normed, st);
+                const float* bias = wf(il, "exp_probs_b.bias");
+                const float* nx = cd.normed;
+                route_tokens(m_, il, nx, bias, T_tot, ra, cd.rlogits, cd.ids, cd.rw, st, T_tot >= 256 && n % 32 == 0);
+                if (cd.ffn) {
+                    if (!cd.ffn->prepare_routed(il, T_tot, cd.ids, st, nx, err)) return false;
+                    if (!cd.ffn->routed(il, T_tot, nx, cd.ids, cd.rw, cd.moe, st, err, cd.sh)) return false;
+                } else {
+                    if (!op_[card]->routed_experts_batch(il, 0, T_tot, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return false;
+                    if (!op_[card]->shared_expert_batch(il, 0, T_tot, nx, cd.sh, (int) n, st, err)) return false;
+                }
+                add(cd.moe, cd.sh, cd.sum, (int) (T_tot * n), st);
+                hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T_tot, (int) n, cd.x, st);
+                pre_prev = coef_f;
+            }
+            cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            if (cudaStreamSynchronize(st_[c]) != cudaSuccess) {
+                err = "deepseek41: packed prefill stream sync failed";
+                return false;
+            }
+        }
+        drain.owner = nullptr;
+        for (int s = 0; s < n_segs; ++s) {
+            if (segs[s].seg_done && !segs[s].seg_done(segs[s].n_tokens, segs[s].pos0, err)) return false;
+        }
+        auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return 0.f;
+            }
+            return ms;
+        };
+        for (size_t i : eng_order) {
+            const int c = m_.card_of(en.layers[i]);
+            core::OnDevice there(dev_[(size_t) c]);
+            timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
+        }
+        float attn_ms = 0, ffn_ms = 0, all_ms = 0;
+        for (int il = 0; il < n_run; ++il) {
+            attn_ms += elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
+            ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
+        }
+        const int last0 = std::min(n_run, nc_ > 1 ? xcut_ : n_run) - 1;
+        all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
+        if (nc_ > 1 && n_run > xcut_) all_ms += elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
+        basalt::log::info("basalt deepseek41", "packed prefill chunk of %d tokens (%d sessions): attention %.0f ms, ffn %.0f ms, engram %.0f ms, total %.0f ms",
+                          T_tot, n_segs, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, all_ms);
+        rollback.commit = true;
+        return true;
+    }
     void cancel_ahead() override {
         finish_reads(ahead_);
         ahead_ = EngramReads{};

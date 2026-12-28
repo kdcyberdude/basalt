@@ -188,6 +188,9 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool supports_prefill_packed() const override;
+    int prefill_packed_cap() const override;
+    model::Result prefill_packed(const model::PackedPrefillSeg* segs, int n_segs) override;
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp
@@ -238,6 +241,9 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
+    uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;

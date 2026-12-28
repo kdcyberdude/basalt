@@ -73,6 +73,8 @@ struct Runtime::SplitPipe {
     bool pending = false;
     bool done = false;
     bool spec_on = true;
+    bool primed = false;
+    bool pair_had_drafts = true;
     int pair_half = 0;
     int pair_tok = 0;
     Clock::time_point pair_t0{};
@@ -466,9 +468,16 @@ bool Runtime::batch_round() {
             const bool measured = slot_session(avail[0]).measured_rounds() && !o.reproducible;
             const bool spec_bandit = measured && !full;
             if (split_pipe_->pair_half == 0) {
-                split_pipe_->spec_on = !spec_bandit || spolicy.draft(total_act);
+                if (split_pipe_->primed) {
+                    // Prime already called spolicy.draft(n_act) and set run_==0; keep that warmup pair intact
+                    // instead of advancing run_ to 1 while prime's job_b still has zero drafts!
+                    split_pipe_->primed = false;
+                } else {
+                    split_pipe_->spec_on = !spec_bandit || spolicy.draft(total_act);
+                }
                 split_pipe_->pair_t0 = step_t0;
                 split_pipe_->pair_tok = 0;
+                split_pipe_->pair_had_drafts = true;
             }
             const bool spec = split_pipe_->spec_on;
             const int micro_cap = spec ? pipeline_job_cap(cap, (int) avail.size(), total_act, full) : (int) avail.size();
@@ -488,6 +497,10 @@ bool Runtime::batch_round() {
                 // Let the newly-planned arm govern whether `prev` drafts for its next microbatch so transitioning
                 // to arm 1 drops drafter passes immediately.
                 prev->spec_on = spec;
+                int prev_offered = 0;
+                for (const SlotWin& w : prev->wins)
+                    if (!w.reading) prev_offered += w.T - 1;
+                if (prev_offered == 0) split_pipe_->pair_had_drafts = false;
                 DraftPlan dp;
                 int acc_tok = 0;
                 if (!accept_job(*prev, dp, &acc_tok)) return false;
@@ -503,7 +516,8 @@ bool Runtime::batch_round() {
                 split_pipe_->pair_tok += acc_tok;
                 if (++split_pipe_->pair_half >= 2) {
                     const double pair_ms = std::chrono::duration<double, std::milli>(Clock::now() - split_pipe_->pair_t0).count();
-                    if (spec_bandit && pair_ms > 0.0) spolicy.observe(split_pipe_->pair_tok, pair_ms);
+                    const bool valid_obs = !split_pipe_->spec_on || split_pipe_->pair_had_drafts;
+                    if (spec_bandit && pair_ms > 0.0 && valid_obs) spolicy.observe(split_pipe_->pair_tok, pair_ms);
                     split_pipe_->pair_half = 0;
                 }
                 return true;
@@ -533,6 +547,78 @@ bool Runtime::batch_round() {
         }
     }
     if (act.empty()) return true;
+    // Multi-session packed prefill: if any active slot holds >= 17 deferred prompt tokens before its next
+    // checkpoint/end and the model supports prefill_packed(), execute all pending prompt slices in ONE packed
+    // forward pass (shared weights, isolated per-session KV caches & Engram history), then save turn checkpoints.
+    if (any_reading && slot_session(act[0]).supports_prefill_packed()) {
+        std::vector<int> pack_slots;
+        std::vector<int64_t> pack_takes;
+        int64_t max_take = 0;
+        for (const int b : act) {
+            const BSlot& sl = bs[(size_t) b];
+            if (sl.pend.empty() || sl.gate) continue;
+            int64_t take = (int64_t) sl.pend.size();
+            if (sl.pend_check > sl.p && sl.pend_check - sl.p < take) take = sl.pend_check - sl.p;
+            if (take <= 0) continue;
+            pack_slots.push_back(b);
+            pack_takes.push_back(take);
+            max_take = std::max(max_take, take);
+        }
+        if (max_take >= 17) {
+            const size_t n_pack = pack_slots.size();
+            int64_t total_pack_tok = 0;
+            for (const int64_t tk : pack_takes) total_pack_tok += tk;
+            if (!pool_yield_packed(pack_slots[0], total_pack_tok)) return false;
+            std::vector<std::vector<int32_t>> tok_buf(n_pack);
+            std::vector<basalt::model::PackedPrefillSeg> psegs(n_pack);
+            for (size_t i = 0; i < n_pack; ++i) {
+                const int b = pack_slots[i];
+                const BSlot& sl = bs[(size_t) b];
+                const int64_t take = pack_takes[i];
+                tok_buf[i].resize((size_t) take);
+                tok_buf[i][0] = sl.x;
+                if (take > 1) std::copy_n(sl.pend.begin(), (size_t) (take - 1), tok_buf[i].begin() + 1);
+                psegs[i].session = &slot_session(b);
+                psegs[i].tokens = tok_buf[i].data();
+                psegs[i].n_tokens = (int) take;
+                psegs[i].pos = sl.p;
+            }
+            const Clock::time_point pt0 = Clock::now();
+            const basalt::model::Result pr =
+                slot_session(pack_slots[0]).prefill_packed(psegs.data(), (int) psegs.size());
+            if (!pr.ok()) return failed(pr.message);
+            const Clock::time_point pt1 = Clock::now();
+            bool any_ckpt_pend = false;
+            for (size_t i = 0; i < n_pack; ++i) {
+                const int b = pack_slots[i];
+                BSlot& sl = bs[(size_t) b];
+                const int64_t take = pack_takes[i];
+                sl.ids.insert(sl.ids.end(), tok_buf[i].begin(), tok_buf[i].end());
+                if (sl.sfx)
+                    for (int64_t k = 0; k < take; ++k) sl.sfx->append(sl.pend[(size_t) k]);
+                sl.p += take;
+                sl.x = sl.pend[(size_t) (take - 1)];
+                sl.pend.erase(sl.pend.begin(), sl.pend.begin() + take);
+                sl.gap_armed = false;
+                if (auto& first = sl.first_token_timing; first && !first->emitted) {
+                    if (pt0 >= first->last) first->mark(FirstTokenTiming::Other, pt0);
+                    first->mark(FirstTokenTiming::Read, pt1);
+                }
+                if (sl.p == sl.pend_check) {
+                    if (!slot_turn_checkpoint(b)) {
+                        emit_err("saving a conversation checkpoint failed: %s", err.c_str());
+                        return false;
+                    }
+                    sl.pend_check = -1;
+                    if (!sl.pend.empty()) any_ckpt_pend = true;
+                    if (auto& first = sl.first_token_timing; first && !first->emitted)
+                        first->mark(FirstTokenTiming::Checkpoint, Clock::now());
+                }
+            }
+            if (any_ckpt_pend) ckd_finish();
+            return true;
+        }
+    }
     lone_round = act.size() == 1;
     const auto all_act_pipe_ok = [&] {
         return std::all_of(act.begin(), act.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });
@@ -640,6 +726,8 @@ bool Runtime::batch_round() {
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             split_pipe_->spec_on = spec;
+            split_pipe_->primed = true;
+            split_pipe_->pair_had_drafts = true;
             split_pipe_->pair_half = 0;
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);

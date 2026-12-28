@@ -306,15 +306,7 @@ void KernelOps::reset() {
     }
 }
 
-bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
-                     void* stream, std::string& err) {
-    if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
-    return batch_->run(il, pos0, n_tokens, x, out, stream, err);
-}
-
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
-    close_batch();
-    core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+AttnCaches KernelOps::attn_caches() {
     AttnCaches c;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
@@ -326,6 +318,34 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.adapter = &adapter_;
+    return c;
+}
+
+bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
+                     void* stream, std::string& err) {
+    if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+    return batch_->run(il, pos0, n_tokens, x, out, stream, err);
+}
+
+bool KernelOps::attention_batch_packed(int il, const PackedAttnOp* segs, int n_segs, int total_tokens, bool upload_pos,
+                                       const float* x, float* out, int, void* stream, std::string& err) {
+    if (!batch_open(err)) return false;
+    std::vector<PackedAttnSeg> psegs((size_t) n_segs);
+    for (int i = 0; i < n_segs; ++i) {
+        auto* ko = static_cast<KernelOps*>(segs[i].ops);
+        if (!ko->ensure_positions(segs[i].pos0 + segs[i].n_tokens, err)) return false;
+        psegs[(size_t) i].caches = ko->attn_caches();
+        psegs[(size_t) i].pos0 = segs[i].pos0;
+        psegs[(size_t) i].offset = segs[i].offset;
+        psegs[(size_t) i].n_tokens = segs[i].n_tokens;
+    }
+    return batch_->run_packed(il, psegs.data(), n_segs, total_tokens, upload_pos, x, out, stream, err);
+}
+
+bool KernelOps::open_batch(int max_tokens, std::string& err) {
+    close_batch();
+    core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+    const AttnCaches c = attn_caches();
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
     const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
@@ -380,7 +400,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         size_t free_b = 0, total_b = 0;
         if (!m_.shared_prefill() && tier_ &&
             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            free_b > tier_->free_floor() + (96ull << 20)) {
+            free_b >= std::max<uint64_t>(tier_->free_floor(), 128ull << 20) + (128ull << 20)) {
             std::string e;
             cudaDeviceSynchronize();
             if (!tier_->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());

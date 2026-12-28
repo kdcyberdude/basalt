@@ -140,7 +140,50 @@ public:
             const float* xs = x + (size_t) s0 * kAttnEmbd;
             select_fixed(S, stream);
             if (!dense_in(il, s0, S, xs, stream, err)) return false;
-            if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
+            if (!sub_slice(il, pos0 + s0, s0, 0, S, xs, stream, err)) return false;
+            if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+        }
+        return true;
+    }
+
+    bool run_packed(int il, const PackedAttnSeg* segs, int n_segs, int T_tot, bool upload_pos,
+                    const float* x, float* out, void* stream, std::string& err) override {
+        cudaStream_t st = (cudaStream_t) stream;
+        if (n_segs < 1 || T_tot < 1 || T_tot > cap_) {
+            err = "deepseek41: packed attention chunk out of bounds";
+            return false;
+        }
+        for (int i = 0; i < n_segs; ++i) {
+            if (segs[i].n_tokens < 1 || segs[i].pos0 + segs[i].n_tokens > max_pos_ ||
+                segs[i].offset < 0 || segs[i].offset + segs[i].n_tokens > T_tot) {
+                err = "deepseek41: packed attention segment exceeds cache capacity";
+                return false;
+            }
+        }
+        if (upload_pos) upload_positions_packed(segs, n_segs, T_tot, st);
+        const AttnCaches saved_c = c_;
+        c_ = segs[0].caches;   // shared read-only format/freq/rope tables (identical across sessions)
+        struct RestoreCaches {
+            AttnCaches& dst;
+            AttnCaches val;
+            ~RestoreCaches() { dst = val; }
+        } restore{c_, saved_c};
+        for (int s0 = 0; s0 < T_tot; s0 += kSub) {
+            const int S = std::min(kSub, T_tot - s0);
+            const float* xs = x + (size_t) s0 * kAttnEmbd;
+            select_fixed(S, stream);
+            if (!dense_in(il, s0, S, xs, stream, err)) return false;
+            for (int i = 0; i < n_segs; ++i) {
+                const int g_lo = std::max(s0, segs[i].offset);
+                const int g_hi = std::min(s0 + S, segs[i].offset + segs[i].n_tokens);
+                if (g_lo >= g_hi) continue;
+                const int loc = g_lo - s0;
+                const int len = g_hi - g_lo;
+                const int64_t seg_p0 = segs[i].pos0 + (g_lo - segs[i].offset);
+                c_ = segs[i].caches;
+                if (!sub_slice(il, seg_p0, g_lo, loc, len, xs + (size_t) loc * kAttnEmbd, stream, err)) return false;
+            }
+            c_ = segs[0].caches;
             if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
         }
         return true;
@@ -211,6 +254,37 @@ private:
         pos_live_ = true;
         chunk_pos0_ = pos0;
         chunk_n_ = T;
+    }
+
+    // positions, window bounds and visible compressed rows of a packed multi-session chunk
+    void upload_positions_packed(const PackedAttnSeg* segs, int n_segs, int T_tot, cudaStream_t st) {
+        if (pos_live_) cudaEventSynchronize(pos_copied_);
+        int32_t* pos = h_pos_;
+        int32_t* start = pos + T_tot;
+        int32_t* n = start + T_tot;
+        int32_t* l1 = n + T_tot;
+        int32_t* l2 = l1 + T_tot;
+        for (int i = 0; i < n_segs; ++i) {
+            for (int t = 0; t < segs[i].n_tokens; ++t) {
+                const int g = segs[i].offset + t;
+                const int32_t p = (int32_t) (segs[i].pos0 + t);
+                pos[g] = p;
+                start[g] = std::max<int32_t>(0, p - (kWindow - 1));
+                n[g] = p - start[g] + 1;
+                l1[g] = p + 1;
+                l2[g] = (p + 1) / 2;
+            }
+        }
+        d_pos_ = d_pos_buf_;
+        d_start_ = d_pos_ + T_tot;
+        d_n_ = d_start_ + T_tot;
+        d_lim_[0] = d_n_ + T_tot;
+        d_lim_[1] = d_lim_[0] + T_tot;
+        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 5 * (size_t) T_tot * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaEventRecord(pos_copied_, st);
+        pos_live_ = true;
+        chunk_pos0_ = -1;
+        chunk_n_ = 0;
     }
 
     struct Fixed {
@@ -340,8 +414,9 @@ private:
         return true;
     }
 
-    // One sub-chunk of S tokens starting at token s0 of the chunk: window, compressor, indexer, sparse attention.
-    bool sub(int il, int64_t pos0, int s0, int S, const float* x, void* stream, std::string& err) {
+    // One contiguous segment slice of `len` tokens starting at absolute position `p0`, global chunk offset `g0`,
+    // and sub-chunk offset `sub_off`: window, compressor, indexer, sparse attention on the currently bound `c_`.
+    bool sub_slice(int il, int64_t p0, int g0_base, int sub_off, int len, const float* x, void* stream, std::string& err) {
         const int ratio = g_.compress_ratio[(size_t) il];
         const int kind = ratio ? 1 : 0;
         auto Tn = [&](const char* s) { return m_.tensor(il, s); };
@@ -350,21 +425,20 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        const int32_t *d_pos = d_pos_ + s0, *d_start = d_start_ + s0, *d_n = d_n_ + s0;
-        const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + s0 : nullptr;
-        const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
+        const int32_t *d_pos = d_pos_ + g0_base, *d_start = d_start_ + g0_base, *d_n = d_n_ + g0_base;
+        const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + g0_base : nullptr;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
         const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
-        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
-                        std::max(0, S - kWindowSlots), c_.format, stream);
+        kv_window_stage(kvraw_ + (size_t) sub_off * kLatent, (const float*) kvn->ptr, d_pos, len, g_.rms_eps, c_.freq[kind],
+                        (uint8_t*) stage_, kStageSlots, ring, std::max(0, len - kWindowSlots), c_.format, stream);
 
         int sel = 0;
         if (ratio) {
             const int ks = kv_source(il);
             if (ks == il) {
-                if (!compress_sub(il, x, d_pos, S, stream, err)) return false;
+                if (!compress_sub(il, x, d_pos, len, stream, err)) return false;
             }
             if (index_source(il) == il) {
                 const DevTensor *iqb = Tn("indexer.attn_q_b.weight"), *ipj = Tn("indexer.proj.weight");
@@ -373,11 +447,11 @@ private:
                     return false;
                 }
                 // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside the workspace
-                const size_t rows = (size_t) ((p0 + S) / ratio) + 1;
+                const size_t rows = (size_t) ((p0 + len) / ratio) + 1;
                 const int index_tokens = (int) std::max<size_t>(16, std::min<size_t>(kSub, (kIndexBudget - 4096) /
                     ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)));
-                for (int g0 = 0; g0 < S; g0 += index_tokens) {
-                    const int n = std::min(index_tokens, S - g0);
+                for (int g0 = 0; g0 < len; g0 += index_tokens) {
+                    const int n = std::min(index_tokens, len - g0);
                     IndexerArgs ia;
                     ia.mode = index_mode(il);
                     ia.ratio = ratio;
@@ -388,22 +462,21 @@ private:
                     ia.w_proj = (const uint16_t*) ipj->ptr;
                     ia.rope_freq = c_.freq[1];
                     ia.comp_ik = (*c_.comp_ik)[(size_t) ks];
-                    ia.cand_ids = cand_ + (size_t) (s0 + g0) * kMaxCandBlocks;
-                    ia.cand_n = cand_n_ + s0 + g0;
-                    ia.out_ids = ids_ + (size_t) (s0 + g0) * kTopK;
-                    ia.out_n = idn_ + s0 + g0;
-                    indexer_select_batch(ia, qr_ + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
-                                         stream);
+                    ia.cand_ids = cand_ + (size_t) (g0_base + g0) * kMaxCandBlocks;
+                    ia.cand_n = cand_n_ + g0_base + g0;
+                    ia.out_ids = ids_ + (size_t) (g0_base + g0) * kTopK;
+                    ia.out_n = idn_ + g0_base + g0;
+                    indexer_select_batch(ia, qr_ + (size_t) (sub_off + g0) * kAttnQRank,
+                                         x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_, stream);
                 }
             }
             sel = kTopK;
         }
-        (void) pos_last;
 
-        for (int l0 = 0; l0 < S; l0 += kMqaT) {
+        for (int l0 = 0; l0 < len; l0 += kMqaT) {
             MqaArgs a;
-            a.n_tokens = std::min(kMqaT, S - l0);
-            a.q = q_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
+            a.n_tokens = std::min(kMqaT, len - l0);
+            a.q = q_ + (size_t) (sub_off + l0) * kAttnHeads * kAttnHeadDim;
             a.win = stage_;
             a.win_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
             a.win_cap = kStageSlots;
@@ -412,14 +485,14 @@ private:
             if (ratio) {
                 a.comp = (*c_.comp_kv)[(size_t) kv_source(il)];
                 a.comp_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = ids_ + (size_t) (s0 + l0) * kTopK;
+                a.sel = ids_ + (size_t) (g0_base + l0) * kTopK;
                 a.n_sel = sel;
                 a.comp_limit = d_lim + l0;
             }
             a.sinks = (const float*) sk->ptr;
             a.pos = d_pos + l0;
             a.rope = c_.rope[kind];
-            a.out = attn_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
+            a.out = attn_ + (size_t) (sub_off + l0) * kAttnHeads * kAttnHeadDim;
             sparse_mqa_tc(a, mws_, stream);
         }
         return true;

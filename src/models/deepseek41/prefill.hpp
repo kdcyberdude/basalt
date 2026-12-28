@@ -17,6 +17,16 @@ class LayerOps;
 class Prefill {
 public:
     virtual ~Prefill() = default;
+    /// One session's contiguous text slice inside a packed multi-session prefill pass (`run_packed`).
+    struct PackedSeg {
+        LayerOps* ops[2] = {nullptr, nullptr};
+        const int32_t* tokens = nullptr;
+        int n_tokens = 0;
+        int64_t pos0 = 0;
+        std::vector<int32_t>* hist = nullptr;
+        std::function<void(int layer, const float* x_seg, int T_seg, void* stream)> layer_tap;
+        std::function<bool(int T_seg, int64_t pos0, std::string& err)> seg_done;
+    };
     /// Optional: queued at the start of each layer with its streams [T][4][n_embd], on the chunk's stream.
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
     /// Optional: a chunk of T tokens at pos0 has run; false with `err` fails the read.
@@ -28,6 +38,13 @@ public:
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const model::PrefillCallbacks& callbacks,
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
+    /// Runs `n_segs` sessions' contiguous text slices (sum of n_tokens <= capacity()) in a single packed forward pass:
+    /// shared embeddings/Engram/dense/MoE across all tokens, strictly isolated per-segment Engram n-grams & KV caches.
+    virtual bool run_packed(const PackedSeg* segs, int n_segs, std::string& err) {
+        (void) segs; (void) n_segs;
+        err = "deepseek41: packed prefill not implemented";
+        return false;
+    }
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The

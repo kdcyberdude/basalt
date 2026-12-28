@@ -186,6 +186,7 @@ public:
                                     bool skip_yield = false);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
     bool expire_idle_conversations() override;
+    bool pool_yield_packed(int slot, int64_t total_tokens) override { return pool_yield_read(slot, total_tokens); }
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;

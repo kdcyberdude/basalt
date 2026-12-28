@@ -28,12 +28,30 @@ struct AttnCaches {
 
 constexpr int kAttnBatchRows = 1024;   ///< tokens per dense sub-chunk
 
+/// One session's contiguous token slice inside a packed multi-session AttnBatch::run_packed call.
+struct PackedAttnSeg {
+    AttnCaches caches{};
+    int64_t pos0 = 0;
+    int offset = 0;
+    int n_tokens = 0;
+};
+
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// Packed multi-session attention of `layer` over `total_tokens` tokens packed from `n_segs` sessions:
+    /// dense projections (wkv/wq_a/wq_b/wo_a/wo_b) run once across all sessions while window ring, compressor,
+    /// indexer, and sparse MQA run strictly isolated per segment on each session's own KV caches.
+    virtual bool run_packed(int layer, const PackedAttnSeg* segs, int n_segs, int total_tokens, bool upload_pos,
+                            const float* x, float* out, void* stream, std::string& err) {
+        (void) layer; (void) segs; (void) n_segs; (void) total_tokens; (void) upload_pos;
+        (void) x; (void) out; (void) stream;
+        err = "deepseek41: packed attention not implemented";
+        return false;
+    }
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
     /// The scratch of an adapter's step over up to kAttnBatchRows rows, free between its calls.

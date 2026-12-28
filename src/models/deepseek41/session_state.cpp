@@ -289,6 +289,49 @@ uint64_t Session::kv_room_wanted(int64_t) {
     return want;
 }
 
+uint64_t Session::prompt_room_wanted(int64_t tokens) {
+    if (tokens <= prefillp::kShortChunk) return 0;
+    return kv_room_wanted(0);
+}
+
+// Before admitting a prompt or opening a large packed/solo prefill: if allocating this slot's KV growth or
+// reclaiming already-closed expert tier slots would force ensure_positions() to steal VRAM from GPU 0/1's
+// hot expert tiers while unripe idle conversations are holding VRAM, park just enough idle conversations
+// to RAM so 100% of the VRAM expert tier stays resident (exact same kKvHeadroomBytes=160 MiB threshold as
+// KernelOps::ensure_positions).
+uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                        const ModelSession* const* idle, int n_idle) {
+    if (prompt_tokens <= 0 || idle == nullptr || n_idle <= 0 || m_.shared_prefill()) return 0;
+    // Only preempt unripe (<15s) idle slots for genuinely cold prompts (where >= half the prompt is unread),
+    // never for warm Turn-2 / Pass-2 continuations whose siblings are about to resume milliseconds later.
+    if (positions > 0 && prompt_tokens * 2 < positions) return 0;
+    constexpr uint64_t kKvHeadroomBytes = 160ull << 20;
+    uint64_t want = 0;
+    std::string e;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[(size_t) c]) continue;
+        core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+        if (!t) continue;
+        uint64_t idle_kv = 0;
+        for (int i = 0; i < n_idle; ++i) {
+            const auto* s_idle = dynamic_cast<const Session*>(idle[i]);
+            if (s_idle && &s_idle->m_ == &m_ && s_idle->op_[(size_t) c])
+                idle_kv += s_idle->op_[(size_t) c]->kv_backing();
+        }
+        if (idle_kv == 0) continue;
+        const uint64_t closed = t->closed_wanted(0);
+        const uint64_t grow = positions > 0 ? op_[(size_t) c]->kv_growth(positions) : 0;
+        if (closed == 0 && grow == 0) continue;
+        core::OnDevice here(cs_[(size_t) c].dev);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) continue;
+        const uint64_t keep = std::max(t->free_floor(), kKvHeadroomBytes);
+        const uint64_t need = keep + closed + grow;
+        if (free_b < need) want += std::min(idle_kv, need - free_b);
+    }
+    return want;
+}
+
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
@@ -298,6 +341,11 @@ void Session::kv_room_take() {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t || t->closed_wanted(0) == 0) continue;
+        size_t free_b = 0, total_b = 0;
+        if (t->partial_lend() && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t min_reclaim_free = std::max<uint64_t>(t->free_floor(), 128ull << 20) + (128ull << 20);
+            if (free_b < min_reclaim_free) continue;
+        }
         cudaDeviceSynchronize();
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow();

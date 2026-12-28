@@ -126,6 +126,150 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
+bool Session::supports_prefill_packed() const {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_PACK_PREFILL");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+int Session::prefill_packed_cap() const {
+    static const int cap = [] {
+        if (const char* v = std::getenv("BASALT_PACK_PREFILL_CAP")) {
+            const int n = std::atoi(v);
+            if (n >= prefillp::kMinChunk && n <= prefillp::kMaxChunk) return n;
+        }
+        return prefillp::kHomeChunk;
+    }();
+    return cap;
+}
+
+model::Result Session::prefill_packed(const model::PackedPrefillSeg* segs, int n_segs) {
+    if (n_segs <= 0) return {};
+    if (n_segs == 1) {
+        model::PrefillRequest pr;
+        pr.tokens = segs[0].tokens;
+        pr.n_tokens = segs[0].n_tokens;
+        pr.pos = segs[0].pos;
+        pr.total_tokens = segs[0].n_tokens;
+        return segs[0].session->prefill_chunk(pr);
+    }
+    std::vector<Session*> ss((size_t) n_segs, nullptr);
+    int total_tokens = 0;
+    std::string err;
+    for (int i = 0; i < n_segs; ++i) {
+        auto* s = static_cast<Session*>(segs[i].session);
+        if (!s || !segs[i].tokens || segs[i].n_tokens < 1)
+            return {model::Status::Error, "deepseek41: invalid packed prefill segment"};
+        if (s->adapter_ != adapter::Bank::kBase) {
+            // Fall back cleanly if any segment carries a LoRA adapter.
+            return model::ModelSession::prefill_packed(segs, n_segs);
+        }
+        if (!prefillp::may_resume(segs[i].pos, (int64_t) s->hist_.size(), s->whole_from_))
+            return {model::Status::Error, kSkippedRows};
+        ss[(size_t) i] = s;
+        total_tokens += segs[i].n_tokens;
+    }
+    for (int i = 0; i < n_segs; ++i) {
+        Session* s = ss[(size_t) i];
+        s->sync_rewind(segs[i].pos);
+        s->settle_tier();
+        if (!s->flush_features(segs[i].pos, err)) return {model::Status::Error, err};
+        for (int c = 0; c < s->nc_; ++c) {
+            core::OnDevice here(s->cs_[(size_t) c].dev);
+            cudaStreamSynchronize(s->stream_on(c));
+        }
+        s->in_prompt_ = false;
+        s->reopen_plan_ = 0;
+    }
+    forget_tier_use();
+
+    const int plan_tokens = std::min(total_tokens, prefill_packed_cap());
+    if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
+    const bool kept = open_prompt_path(plan_tokens);
+    if (!kept && plan_tokens > prefillp::kShortPrompt) {
+        lend_tiers(prefill_lend_bytes(plan_tokens));
+    }
+    for (int i = 0; i < n_segs; ++i) {
+        if (!ss[(size_t) i]->ensure_positions(segs[i].pos + segs[i].n_tokens, err))
+            return positions_failed(err);
+    }
+    if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+        err.clear();
+        short_prompt_ = false;
+        lend_tiers(prefill_lend_bytes(plan_tokens));
+        if (!make_prefill_fit(plan_tokens, err)) {
+            err.clear();
+            lend_tiers();
+            if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+        }
+    }
+    if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/false);
+
+    const int cap = prefill_->capacity();
+    std::vector<int> cur_off((size_t) n_segs, 0);
+    for (int i = 0; i < n_segs; ++i)
+        ss[(size_t) i]->kv_valid_ = std::min(ss[(size_t) i]->kv_valid_, segs[i].pos);
+
+    for (;;) {
+        std::vector<Prefill::PackedSeg> batch;
+        std::vector<Session*> batch_ss;
+        int batch_tok = 0;
+        for (int i = 0; i < n_segs && batch_tok < cap; ++i) {
+            const int rem = segs[i].n_tokens - cur_off[(size_t) i];
+            if (rem <= 0) continue;
+            const int take = std::min(rem, cap - batch_tok);
+            Session* s = ss[(size_t) i];
+            Prefill::PackedSeg ps;
+            ps.ops[0] = s->op_[0].get();
+            ps.ops[1] = s->nc_ > 1 ? s->op_[1].get() : nullptr;
+            ps.tokens = segs[i].tokens + cur_off[(size_t) i];
+            ps.n_tokens = take;
+            ps.pos0 = segs[i].pos + cur_off[(size_t) i];
+            ps.hist = &s->hist_;
+            if (s->drafter_) {
+                const bool first_in_batch = batch.empty();
+                ps.layer_tap = [s, first_in_batch](int il, const float* x_seg, int T_seg, void* st) {
+                    const int card = s->m_.card_of(il);
+                    if (first_in_batch && il == s->feat_first_on_[(size_t) card] && card == s->drafter_card_)
+                        s->drafter_->after_staging(st);
+                    const int slot = s->drafter_->feature_slot(il);
+                    if (slot < 0) return;
+                    s->tap_rows_ = std::min(T_seg, kDsparkWindow);
+                    const size_t n = (size_t) s->g_.n_embd;
+                    dspark_hc_mean(x_seg + (size_t) (T_seg - s->tap_rows_) * kHcMult * n, s->tap_rows_, (int) n,
+                                   s->dfeat_on(card) + (size_t) slot * n, s->drafter_->feature_floats(), st);
+                };
+                ps.seg_done = [s](int T_seg, int64_t pos0, std::string& ferr) {
+                    s->staged_ = false;
+                    s->feat_pos0_ = pos0 + T_seg - s->tap_rows_;
+                    s->feat_n_ = s->tap_rows_;
+                    s->tap_rows_ = 0;
+                    return s->flush_features(pos0 + T_seg, ferr);
+                };
+            }
+            batch.push_back(std::move(ps));
+            batch_ss.push_back(s);
+            cur_off[(size_t) i] += take;
+            batch_tok += take;
+        }
+        if (batch.empty()) break;
+        if (!prefill_->run_packed(batch.data(), (int) batch.size(), err)) return prompt_failed(err);
+        for (Session* s : batch_ss) {
+            s->kv_valid_ = (int64_t) s->hist_.size();
+            if (s->drafter_) {
+                core::OnDevice here(s->cs_[0].dev);
+                cudaStreamSynchronize(s->stream_on(0));
+            }
+        }
+    }
+    // Always reclaim lent expert slots cleanly before steady decode resumes.
+    short_prompt_ = false;
+    close_prompt_path(/*reset_prompt=*/true);
+    return {};
+}
+
 model::Result Session::prepare() {
     std::string e;
     // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.

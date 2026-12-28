@@ -330,6 +330,30 @@ Flow SessionRequest::read_to(int64_t to) {
         if (to == n - 1)
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
+    // Multi-session packed prefill deferral: when another admission is queued (`admit_hold` / `more=1`) or
+    // another active slot already has deferred prompt tokens waiting, defer this plain-text slice (17..4096
+    // tokens, with at most a turn checkpoint inside) into BSlot::pend so batch_round() prefills all waiting
+    // sessions together in ONE packed pass, sharing dense + MoE weights across all sessions!
+    {
+        const int64_t unread = n - 1 - at;
+        const bool no_other_stops = root_at <= at && document_at <= at && media_at <= at && media_prefix_at <= at &&
+                                    std::none_of(stride_at.begin(), stride_at.end(), [&](int64_t s) { return s > at; }) &&
+                                    std::none_of(shared_at.begin(), shared_at.end(), [&](int64_t s) { return s > at; });
+        bool pack_company = runtime_.admit_hold;
+        for (const BSlot& sl : rt_.bs) pack_company = pack_company || (sl.active && !sl.pend.empty());
+        if (pack_company && batch && runtime_.admit_slot >= 0 && !runtime_.o.reproducible &&
+            !req_decode_only && want_adapter == 0 && next_block_ >= blocks_.size() && runtime_.req_imgs.empty() &&
+            ppl == nullptr && req_score < 0 && no_other_stops &&
+            (to == n - 1 || to == turn_at) &&
+            unread >= 17 && unread <= 4096 &&
+            rt_.session().supports_prefill_packed()) {
+            batch_first = true;
+            defer_read = at;
+            fold_p0 = at;
+            at = n - 1;
+            return Flow::proceed;
+        }
+    }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
     if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;

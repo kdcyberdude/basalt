@@ -235,6 +235,8 @@ public:
     virtual double next_park_due() const { return -1.0; }
     /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
     virtual bool expire_idle_conversations() { return false; }
+    /// Before a multi-session packed prefill of `total_tokens`: yield idle conversations holding VRAM if experts want room.
+    virtual bool pool_yield_packed(int slot, int64_t total_tokens) { (void) slot; (void) total_tokens; return true; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};

@@ -215,12 +215,39 @@ struct PrefillRequest : PrefillCallbacks {
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
 
+/// One session's contiguous text slice inside a multi-session packed prefill call.
+class ModelSession;
+struct PackedPrefillSeg {
+    ModelSession* session = nullptr;
+    const int32_t* tokens = nullptr;
+    int n_tokens = 0;
+    int64_t pos = 0;
+};
+
 /// Model-owned per-conversation state (recurrent state, KV, windows).
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// True when this session supports packing multiple sessions' plain-text prefills into a single
+    /// forward pass (shared dense + MoE weights, isolated per-session KV caches and history).
+    virtual bool supports_prefill_packed() const { return false; }
+    /// Preferred maximum packed token slice per prefill_packed() call (0: unsupported).
+    virtual int prefill_packed_cap() const { return 0; }
+    /// Runs n_segs sessions' plain-text slices in one packed prefill pass (weights read once across all
+    /// sessions; each session writes strictly into its own KV cache and updates its own history/drafter).
+    virtual Result prefill_packed(const PackedPrefillSeg* segs, int n_segs) {
+        for (int i = 0; i < n_segs; ++i) {
+            PrefillRequest pr;
+            pr.tokens = segs[i].tokens;
+            pr.n_tokens = segs[i].n_tokens;
+            pr.pos = segs[i].pos;
+            pr.total_tokens = segs[i].n_tokens;
+            if (Result r = segs[i].session->prefill_chunk(pr); !r.ok()) return r;
+        }
+        return {};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

@@ -66,6 +66,21 @@ public:
     /// The defaults run the single-token ops one after another; an implementation may batch them.
     virtual bool attention_batch(int layer, int64_t pos0, int n_tokens, const int32_t* tokens, const float* x,
                                  float* out, int n_embd, void* stream, std::string& err);
+    struct PackedAttnOp {
+        LayerOps* ops = nullptr;
+        int64_t pos0 = 0;
+        int offset = 0;
+        int n_tokens = 0;
+    };
+    /// Packed multi-session prompt attention sharing dense weights across segments while isolating each segment's KV.
+    virtual bool attention_batch_packed(int layer, const PackedAttnOp* segs, int n_segs, int total_tokens,
+                                        bool upload_pos, const float* x, float* out, int n_embd, void* stream,
+                                        std::string& err) {
+        (void) layer; (void) segs; (void) n_segs; (void) total_tokens; (void) upload_pos;
+        (void) x; (void) out; (void) n_embd; (void) stream;
+        err = "deepseek41: packed batch attention is not supported by this layer ops";
+        return false;
+    }
     virtual bool routed_experts_batch(int layer, int64_t pos0, int n_tokens, const float* x, const int32_t* ids,
                                       const float* weights, int k, float* out, int n_embd, void* stream,
                                       std::string& err);
