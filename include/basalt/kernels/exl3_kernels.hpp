@@ -26,6 +26,11 @@ NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, i
 size_t exl3_expert_scratch_bytes(int64_t cap_entries, int64_t n_embd, int64_t n_ff);
 /// y = x for `n` floats: a token's activation kept for the grouped call.
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream);
+/// Fused active-token FP32 row copy + mapped plan upload for CUDA-graph-captured STQ peer dispatch:
+/// copies `n_words` uint32s from `src` to `dst` and copies each row `t` of `x` (`n_rows x n_cols`) to `y`
+/// when `tok_mask_word_off < 0` or bit `t` of `((uint64_t)src[off] | ((uint64_t)src[off+1] << 32))` is set.
+void exl3_copy_rows_meta(const float* x, int64_t n_rows, int64_t n_cols, float* y, const void* src, void* dst,
+                         int n_words, void* stream, int tok_mask_word_off = -1);
 
 /// native_expert_grouped's contract with `x` the tokens' float rows (n_embd each): group g's blob at grp_ptr[g],
 /// its entries [grp_start[g], grp_start[g+1]) read row ent_tok[e] of x and write row ent_dst[e] of `out`.

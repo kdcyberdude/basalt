@@ -19,6 +19,7 @@
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -307,7 +308,7 @@ private:
         int64_t n_tok = 0, k = 0, eff_groups = 0;
         int gu_type = 0, up_type = 0, d_type = 0;
         float swiglu_limit = 0.0f, gate_softcap = 0.0f, up_softcap = 0.0f, relu2_cap = 0.0f;
-        bool gelu = false, p2p_out = false, p2p_sig = false, tile = false;
+        bool gelu = false, p2p_out = false, p2p_sig = false, tile = false, stq_v8 = false;
         const float* x_host = nullptr;
         bool operator==(const ArmGraphKey& o) const {
             return n_tok == o.n_tok && k == o.k && eff_groups == o.eff_groups &&
@@ -315,13 +316,14 @@ private:
                    swiglu_limit == o.swiglu_limit && gate_softcap == o.gate_softcap &&
                    up_softcap == o.up_softcap && relu2_cap == o.relu2_cap &&
                    gelu == o.gelu && p2p_out == o.p2p_out && p2p_sig == o.p2p_sig &&
-                   tile == o.tile && x_host == o.x_host;
+                   tile == o.tile && stq_v8 == o.stq_v8 && x_host == o.x_host;
         }
     };
     std::vector<std::pair<ArmGraphKey, cudaGraphExec_t>> arm_graphs_;
     bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
+    bool armed_stq_graph_ = false;                    ///< the armed STQ share uses CUDA-graph-captured v8_dev dispatch
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
@@ -338,10 +340,16 @@ private:
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
     std::vector<uint8_t> stq_layer_;                  ///< [layer] 1 if `layer` runs EXL3/STQ dispatch
     bool has_stq_layers_ = false;
+    std::vector<kernels::Exl3ExpertDesc> h_v8_descs_; ///< [n_layers * n_expert] host table of PAIR1 descriptors
+    kernels::Exl3ExpertDesc* d_v8_descs_ = nullptr;   ///< device copy on `device_` for CUDA-graph v8_dev dispatch
+    bool stq_v8_dev_ok_ = true;                       ///< true while every registered STQ expert is PAIR1
+    bool stq_v8_descs_dirty_ = false;
+    bool stq_v8_warmed_ = false;
     bool is_stq_layer(int64_t layer) const {
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }
     bool ensure_stq_scratch(std::string& err);
+    bool ensure_stq_v8_descs(std::string& err);
     bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
                        float* out_override = nullptr);
@@ -359,7 +367,7 @@ private:
     void* d_fplan_ = nullptr;
     int fetched_groups_ = 0, fetched_rows_ = 0;       ///< what the last raise planned in scratch slots, not yet queued
     /// The entries of `kind` 3 into h_fplan_: each fetched expert's slot and the entries that use it.
-    bool plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
+    bool plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
     /// The layouts whose kernels have run on this card: the first share of a layout runs them with an empty plan first
     std::vector<kernels::NativeExpertLayout> loaded_;
     /// Spins until the stream has run what was queued.

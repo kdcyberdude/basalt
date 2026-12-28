@@ -29,6 +29,44 @@ __global__ void exl3_copy_f4_kernel(const float4* __restrict__ x, float4* __rest
     if (i < n4) y[i] = x[i];
 }
 
+__global__ void exl3_copy_rows_meta_f4_kernel(const float4* __restrict__ x, float4* __restrict__ y, long long n4,
+                                              long long n_cols4, unsigned xblocks, const uint32_t* __restrict__ src,
+                                              uint32_t* __restrict__ dst, int n_words, int tok_mask_off) {
+    if (blockIdx.x >= xblocks) {
+        const int w = (int) (blockIdx.x - xblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    if (tok_mask_off >= 0) {
+        const uint64_t mask = (uint64_t) src[tok_mask_off] | ((uint64_t) src[tok_mask_off + 1] << 32);
+        if (mask == 0ull) return;
+        const long long t = i / n_cols4;
+        if (t < 64 && ((mask >> t) & 1ull) == 0ull) return;
+    }
+    y[i] = x[i];
+}
+
+__global__ void exl3_copy_rows_meta_kernel(const float* __restrict__ x, float* __restrict__ y, long long n,
+                                           long long n_cols, unsigned xblocks, const uint32_t* __restrict__ src,
+                                           uint32_t* __restrict__ dst, int n_words, int tok_mask_off) {
+    if (blockIdx.x >= xblocks) {
+        const int w = (int) (blockIdx.x - xblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (tok_mask_off >= 0) {
+        const uint64_t mask = (uint64_t) src[tok_mask_off] | ((uint64_t) src[tok_mask_off + 1] << 32);
+        if (mask == 0ull) return;
+        const long long t = i / n_cols;
+        if (t < 64 && ((mask >> t) & 1ull) == 0ull) return;
+    }
+    y[i] = x[i];
+}
+
 // x[m][e] = H (suh_m * x[tok[e]]) for the gate (m = 0) and the up (m = 1) matrix of entry e's expert, split.
 // Grid (2 n_embd / 128, cap), 128 threads.
 __device__ __forceinline__ void exl3_in_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,

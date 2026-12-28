@@ -6,6 +6,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/window_clock.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -62,6 +63,7 @@ void PeerExperts::close() {
         if (d_meta_) cudaFree(d_meta_);
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
+        if (d_v8_descs_) cudaFree(d_v8_descs_);
         if (d_scatter_done_) cudaFree(d_scatter_done_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
@@ -114,6 +116,7 @@ void PeerExperts::close() {
     n_ff_ = 0;
     armed_ = false;
     armed_stq_ = false;
+    armed_stq_graph_ = false;
     armed_layer_ = 0;
     queued_ = false;
     plan_experts_.clear();
@@ -122,6 +125,11 @@ void PeerExperts::close() {
     stq_d_types_.clear();
     stq_layer_.clear();
     has_stq_layers_ = false;
+    h_v8_descs_.clear();
+    d_v8_descs_ = nullptr;
+    stq_v8_dev_ok_ = true;
+    stq_v8_descs_dirty_ = false;
+    stq_v8_warmed_ = false;
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
@@ -317,10 +325,59 @@ bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::v
         stq_d_types_.resize((size_t) n_layers_);
         stq_layer_.assign((size_t) n_layers_, 0);
     }
+    if (stq_v8_dev_ok_) {
+        if ((int64_t) gu_types.size() == n_expert_ && (int64_t) d_types.size() == n_expert_) {
+            if ((int64_t) h_v8_descs_.size() < n_layers_ * n_expert_)
+                h_v8_descs_.resize((size_t) (n_layers_ * n_expert_));
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const int gt = gu_types[(size_t) e];
+                const int dt = d_types[(size_t) e];
+                if (!basalt::kernels::cpu::stq_pair_supported(gt) ||
+                    !basalt::kernels::cpu::stq_pair_supported(dt) ||
+                    !basalt::kernels::exl3_expert_supported(gt, dt, n_embd_, n_ff_)) {
+                    stq_v8_dev_ok_ = false;
+                    break;
+                }
+                h_v8_descs_[(size_t) (layer * n_expert_ + e)] =
+                    basalt::kernels::exl3_expert_desc_pair1(gt, dt, n_embd_, n_ff_);
+            }
+            if (stq_v8_dev_ok_) stq_v8_descs_dirty_ = true;
+        } else {
+            // Uniform STQ layer: check expert_layout() if available, else fall back cleanly to host-bucket v8.
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            if (lay.native && layer < (int64_t) lay.fmt.size() &&
+                basalt::kernels::cpu::stq_pair_supported(lay.fmt[(size_t) layer].gu_type) &&
+                basalt::kernels::cpu::stq_pair_supported(lay.fmt[(size_t) layer].d_type) &&
+                basalt::kernels::exl3_expert_supported(lay.fmt[(size_t) layer].gu_type,
+                                                       lay.fmt[(size_t) layer].d_type, n_embd_, n_ff_)) {
+                if ((int64_t) h_v8_descs_.size() < n_layers_ * n_expert_)
+                    h_v8_descs_.resize((size_t) (n_layers_ * n_expert_));
+                const kernels::Exl3ExpertDesc d = basalt::kernels::exl3_expert_desc_pair1(
+                    lay.fmt[(size_t) layer].gu_type, lay.fmt[(size_t) layer].d_type, n_embd_, n_ff_);
+                for (int64_t e = 0; e < n_expert_; ++e) h_v8_descs_[(size_t) (layer * n_expert_ + e)] = d;
+                stq_v8_descs_dirty_ = true;
+            } else {
+                stq_v8_dev_ok_ = false;
+            }
+        }
+    }
     stq_gu_types_[(size_t) layer] = std::move(gu_types);
     stq_d_types_[(size_t) layer] = std::move(d_types);
     stq_layer_[(size_t) layer] = 1;
     has_stq_layers_ = true;
+    return true;
+}
+
+bool PeerExperts::ensure_stq_v8_descs(std::string& err) {
+    if (!stq_v8_dev_ok_ || h_v8_descs_.empty() || device_ < 0) return true;
+    if (!stq_v8_descs_dirty_ && d_v8_descs_ != nullptr) return true;
+    On on(device_);
+    if (queued_ && !idle(err)) return false;
+    const size_t bytes = h_v8_descs_.size() * sizeof(kernels::Exl3ExpertDesc);
+    if (d_v8_descs_ == nullptr && !ck(cudaMalloc((void**) &d_v8_descs_, bytes), "stq v8 descs", err)) return false;
+    if (!ck(cudaMemcpy(d_v8_descs_, h_v8_descs_.data(), bytes, cudaMemcpyHostToDevice), "stq v8 descs upload", err))
+        return false;
+    stq_v8_descs_dirty_ = false;
     return true;
 }
 

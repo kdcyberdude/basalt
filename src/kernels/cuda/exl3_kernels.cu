@@ -74,6 +74,26 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
     check("exl3_copy_rows");
 }
 
+void exl3_copy_rows_meta(const float* x, int64_t n_rows, int64_t n_cols, float* y, const void* src, void* dst,
+                         int n_words, void* stream, int tok_mask_word_off) {
+    const long long n = (x && y && n_rows > 0 && n_cols > 0) ? (long long) n_rows * (long long) n_cols : 0;
+    const unsigned cblocks = (src && dst && n_words > 0) ? (unsigned) ((n_words + 255) / 256) : 0;
+    if (n > 0 && (((uintptr_t) x | (uintptr_t) y) & 15u) == 0 && (n_cols & 3) == 0) {
+        const long long n4 = n >> 2;
+        const unsigned xblocks = (unsigned) ((n4 + 255) / 256);
+        if (xblocks + cblocks == 0) return;
+        exl3_copy_rows_meta_f4_kernel<<<xblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            (const float4*) x, (float4*) y, n4, (long long) (n_cols >> 2), xblocks, (const uint32_t*) src,
+            (uint32_t*) dst, n_words, tok_mask_word_off);
+    } else {
+        const unsigned xblocks = n > 0 ? (unsigned) ((n + 255) / 256) : 0;
+        if (xblocks + cblocks == 0) return;
+        exl3_copy_rows_meta_kernel<<<xblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, y, n, (long long) n_cols, xblocks, (const uint32_t*) src, (uint32_t*) dst, n_words, tok_mask_word_off);
+    }
+    check("exl3_copy_rows_meta");
+}
+
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
