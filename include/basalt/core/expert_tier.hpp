@@ -200,7 +200,7 @@ class ExpertTier final : public model::PeerHooks {
 public:
     static constexpr int kMaxK = 512;     ///< distinct experts one lookup holds (a window's rows times their routed experts, at most a layer's experts)
     static constexpr int kMaxWindow = 8;  ///< rows a Use names (start_cpu_rows / fetch_rows take wider windows)
-    static constexpr int kMaxRows = 160;  ///< rows of the widest window the CPU's share quantizes
+    static constexpr int kMaxRows = 320;  ///< rows of the widest window the CPU's share quantizes
 
     /// The tier lookup of one layer's routed experts.
     struct Lookup {

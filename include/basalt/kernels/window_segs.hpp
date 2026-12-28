@@ -13,7 +13,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kWindowSegsMax = 64;   ///< segments one call holds at most
+constexpr int kWindowSegsMax = 128;  ///< segments one call holds at most
 
 /// Segment i is rows row0[i] .. row0[i + 1] - 1 of the call, at consecutive positions of one conversation. n = 0: the call
 /// is one conversation's (row0 unused), as before batching.

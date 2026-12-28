@@ -436,7 +436,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     const bool p2p_out = p2p_rows_ != nullptr;
     const bool p2p_sig = p2p_out && p2p_join_ != nullptr;
     const bool use_p2p_reduce = use_stq_graph && p2p_sig && d_scatter_done_ != nullptr && p2p_peer_acc_ != nullptr &&
-                                n_tok > 0 && n_tok <= p2p_peer_acc_rows_ && n_tok <= 160 && k >= 3;
+                                n_tok > 0 && n_tok <= p2p_peer_acc_rows_ && n_tok <= 320 && k >= 3;
     armed_p2p_reduce_ = use_p2p_reduce;
     const ArmGraphKey gkey{n_tok, k, eff_groups, L.gu_type, L.up_type, L.d_type, L.swiglu_limit,
                            L.gate_softcap, L.up_softcap, L.relu2_cap, L.gelu, p2p_out, p2p_sig, use_p2p_reduce,
@@ -537,8 +537,8 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
             hm.out_row[0] = 0;
         } else {
             auto* w_row = reinterpret_cast<float*>(hm.dn_off);
-            int32_t t_cnt[160] = {};
-            int32_t t_pos[160] = {};
+            int32_t t_cnt[320] = {};
+            int32_t t_pos[320] = {};
             for (int r = 0; r < rows; ++r) {
                 w_row[r] = weights[row_of_[(size_t) r]];
                 ++t_cnt[hm.tok[r]];

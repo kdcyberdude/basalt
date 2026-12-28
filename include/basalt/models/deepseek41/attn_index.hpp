@@ -15,10 +15,16 @@
 namespace basalt::models::deepseek41 {
 
 constexpr int kMaxT = 8;                ///< tokens per call (a session's own window)
-constexpr int kMaxRows = 160;           ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
-constexpr int kMaxSegs = 64;            ///< maximum ragged segments in one batch window (matches kernels::kWindowSegsMax)
-/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
-constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxT, kMaxRows); }
+constexpr int kMaxRows = 320;           ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
+constexpr int kMaxSegs = 128;           ///< maximum ragged segments in one batch window (matches kernels::kWindowSegsMax)
+/// Rows of the batch windows of `sessions` sessions: preserve exact 160-row VRAM budget up to 64 slots, and scale
+/// cleanly to sessions + 64 (up to kMaxRows, e.g. 192 at 128 slots) without starving GPU 0 KV/sampler headroom.
+constexpr int window_rows(int sessions) {
+    if (sessions <= 32) return model::batch_window_rows(sessions, kMaxT, 160);
+    if (sessions <= 64) return 160;
+    const int r = sessions + 64;
+    return r > kMaxRows ? kMaxRows : r;
+}
 constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); the last kRopeDim dims are rotated
 constexpr int kRopeDim = 64;
 constexpr int kWindow = 128;            ///< a query attends positions [max(0, p-127), p]

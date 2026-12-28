@@ -16,7 +16,7 @@ namespace {
 constexpr int kFastWideBlocks = 64;
 constexpr int kFastWideThreads = 256;
 constexpr int kFastWideCap = 1024;
-constexpr int kFastWideMaxRows = 160;
+constexpr int kFastWideMaxRows = 320;
 
 struct alignas(16) FastWideRow {
     unsigned long long item[kFastWideCap];   // (wide_key(s) << 32) | (uint32_t) id

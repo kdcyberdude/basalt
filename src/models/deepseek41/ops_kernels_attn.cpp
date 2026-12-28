@@ -433,7 +433,7 @@ bool KernelOps::ensure_tier(std::string& err) {
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
     const size_t n_peers = t->peers().size();
-    if (!sc_->ex_peer_acc && n_peers > 0 && n_peers <= 8 && rows > 0 && rows <= 160 && sc_->has_exl3) {
+    if (!sc_->ex_peer_acc && n_peers > 0 && n_peers <= 8 && rows > 0 && rows <= 320 && sc_->has_exl3) {
         const size_t acc_bytes = n_peers * (size_t) rows * (size_t) g_.n_embd * sizeof(float);
         if (sc_->alloc((void**) &sc_->ex_peer_acc, acc_bytes)) {
             sc_->ex_peer_acc_rows = rows;

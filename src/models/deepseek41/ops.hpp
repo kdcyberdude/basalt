@@ -55,7 +55,7 @@ void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int 
 
 /// Compact row-source descriptor of a window: each entry r = t * n_rows + k selects one of 3 bases via 2 bits in
 /// `kind` (0 = dev_rows + r * n, 1 = host_rows + r * n, 2 = skip / zero / folded into peer_acc).
-constexpr int kWindowRowPtrs = 1280;
+constexpr int kWindowRowPtrs = 2560;
 struct WindowRowPtrs {
     const float* dev_rows = nullptr;
     const float* host_rows = nullptr;

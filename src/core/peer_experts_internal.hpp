@@ -19,7 +19,7 @@ extern int64_t g_cap;   // entries per layer: MAXT tokens x up to 16 routed expe
 
 size_t scratch_bytes(int64_t n_ff);
 
-constexpr int64_t kMetaMax = 1280;      // the most entries a tier can be asked to take (set_capacity): the widest batch window's rows times the experts a row uses
+constexpr int64_t kMetaMax = 2560;      // the most entries a tier can be asked to take (set_capacity): the widest batch window's rows times the experts a row uses
 
 // Host and device see the same packed plan. The peer can queue its copy before the routing
 // decision because both sides know the window capacity (tokens x top-k), even for an empty

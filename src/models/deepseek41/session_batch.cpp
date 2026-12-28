@@ -547,21 +547,59 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
         const Session* s = static_cast<const Session*>(v.ss[i]);
         slots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.head[i], v.reqs[i].logits != nullptr)};
     }
+    const int vchunk = std::min(R, kernels::kQ6kVheadMaxCols);
     const bool use_vhead =
         v.n <= kMaxRows &&
         vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
-                             kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
+                             kernels::q6k_vhead_supported(n, g_.n_vocab, vchunk), slots, ns);
     if (use_vhead) {
         kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
-        if (head->type == 30)
-            kernels::bf16_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
-        else
-            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
+        const size_t qrow = kernels::native_q8_1_bytes(n, 1);
+        for (int off = 0; off < R; off += kernels::kQ6kVheadMaxCols) {
+            const int chunk = std::min(kernels::kQ6kVheadMaxCols, R - off);
+            const void* q_c = static_cast<const uint8_t*>(q8_) + (size_t) off * qrow;
+            float* log_c = blogits_ + (size_t) off * (size_t) g_.n_vocab;
+            if (head->type == 30)
+                kernels::bf16_vhead(m_.vhead_proxy(), head->ptr, q_c, log_c, n, g_.n_vocab, chunk, m_.vhead_ws(), st);
+            else
+                kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q_c, log_c, n, g_.n_vocab, chunk, m_.vhead_ws(), st);
+        }
         batch_head_approx_ = true;
-    } else {
-        dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
-        batch_head_approx_ = false;
+        return true;
     }
+    // Wide non-vhead BF16 LM head (R >= 32): single BF16 Tensor-Core GEMM reads output.weight once instead of
+    // CUDA-core MMVQ sweeps; both x_ and x2_ are dead after hc_post/hc_pre/rms_norm, so x2_ holds x_bf16 and x_
+    // supplies the cuBLAS workspace with zero extra VRAM allocation.
+    if (head->type == 30 && R >= 32 && x_ != nullptr && x2_ != nullptr && rows_[(size_t) head_]) {
+        WindowRows& wr = *rows_[(size_t) head_];
+        if (!wr.head_blas) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (96ull << 20)) {
+                if (cublasCreate(&wr.head_blas) != CUBLAS_STATUS_SUCCESS) {
+                    wr.head_blas = nullptr;
+                    (void) cudaGetLastError();
+                } else {
+                    const size_t ws_bytes = 4ull * (size_t) n * (size_t) m_.batch_rows() * sizeof(float);
+                    (void) cublasSetWorkspace(wr.head_blas, x_, ws_bytes);
+                }
+            }
+        }
+        if (wr.head_blas) {
+            auto* x_bf16 = reinterpret_cast<uint16_t*>(x2_);
+            kernels::f32_to_bf16_bulk(normed_, x_bf16, (int64_t) R * (int64_t) n, st);
+            const float alpha = 1.0f, beta = 0.0f;
+            if (cublasSetStream(wr.head_blas, (cudaStream_t) st) == CUBLAS_STATUS_SUCCESS &&
+                cublasGemmEx(wr.head_blas, CUBLAS_OP_T, CUBLAS_OP_N, g_.n_vocab, R, n, &alpha, head->ptr,
+                             CUDA_R_16BF, n, x_bf16, CUDA_R_16BF, n, &beta, blogits_, CUDA_R_32F, g_.n_vocab,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                batch_head_approx_ = false;
+                return true;
+            }
+            (void) cudaGetLastError();
+        }
+    }
+    dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
+    batch_head_approx_ = false;
     return true;
 }
 

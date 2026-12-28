@@ -432,10 +432,14 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             return false;
         }
     }
+    constexpr uint64_t kKvHeadroomBytes = 160ull << 20;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
-        const uint64_t keep = tier_ ? tier_->free_floor() : 0;
+        const uint64_t base_floor = tier_ ? tier_->free_floor() : 0;
+        const uint64_t keep = (attempt < 2 && tier_ && tier_->partial_lend() && tier_->slots() > 32)
+                                  ? std::max(base_floor, kKvHeadroomBytes)
+                                  : base_floor;
         if (fixed_.backed() < 1) {
             bool refused = false;
             ok = fixed_.back(1, pool, nullptr, refused, e, keep);
@@ -462,7 +466,11 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         if (attempt == 1 && tier_ && tier_->partial_lend() && need > 0) {
             const int64_t before = tier_->slots();
             cudaDeviceSynchronize();
-            if (tier_->lend(need)) {
+            uint64_t lend_want = need + (128ull << 20);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < keep + need)
+                lend_want = (keep + need - free_b) + (128ull << 20);
+            if (tier_->lend(lend_want)) {
                 if (tier_->slots() < before) {
                     lent_here_ = true;
                     basalt::log::warn("basalt deepseek41", "the compressed caches borrowed VRAM tier slots at %lld positions",

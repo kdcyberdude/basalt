@@ -16,6 +16,7 @@
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
@@ -38,6 +39,7 @@
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -102,8 +104,10 @@ struct WindowRows {
     // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
     float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
     int hand_next = 0;
+    cublasHandle_t head_blas = nullptr;   // lazily created on head card for wide R > 64 BF16 TC LM head
     ~WindowRows() {
         core::OnDevice here(dev);
+        if (head_blas) cublasDestroy(head_blas);
         for (void* p : dev_allocs) cudaFree(p);
         for (void* p : host_allocs) cudaFreeHost(p);
     }
@@ -342,6 +346,11 @@ private:
             return body();
         }
         if (!exec) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (256ull << 20)) {
+                graph_pause_ = kGraphPause;
+                return body();
+            }
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
             const bool ok = body();
