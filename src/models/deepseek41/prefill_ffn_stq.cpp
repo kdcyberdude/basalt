@@ -117,17 +117,16 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         if (any_mpeer) {
             if (ae.src.peer && ae.peer_card >= 0 && (size_t) ae.peer_card < n_mpeers && msp[(size_t) ae.peer_card]) {
-                // In fp16_x_only mode a peer has no FP32 d_x_ for fused small-row kernels; for T >= 512 we already
-                // broadcast FP16 x and run all peer experts on the FP16 dequant+GEMM path, so only offload tiny
-                // experts to main when T < 512.
-                if (T < 512 && msp[(size_t) ae.peer_card]->fp16_x_only() && ae.ne <= kStqFusedRows) {
+                // Keep peer experts local on their owning GPU whenever FP16 activation broadcast is available (including
+                // 64 <= T < 512 agentic turns!), avoiding pulling ~160 GB of peer blobs over PCIe to GPU 0.
+                if (x_f16_ == nullptr && msp[(size_t) ae.peer_card]->fp16_x_only() && ae.ne <= kStqFusedRows) {
                     other.push_back(ae);
                 } else {
                     mpeer_lists[(size_t) ae.peer_card].push_back(ae);
                 }
                 continue;
             }
-            if (!ae.src.dev && !ae.src.peer && ae.src.pinned && (ae.ne > kStqFusedRows || (x_f16_ != nullptr && T >= 512))) {
+            if (!ae.src.dev && !ae.src.peer && ae.src.pinned && (ae.ne > kStqFusedRows || x_f16_ != nullptr)) {
                 ram_list.push_back(ae);
                 continue;
             }
@@ -292,7 +291,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     for (const ActiveExp& ae : mpeer_lists[c]) wsum += exp_work_f(ae.ne);
                     peer_time[c] = wsum * inv_rows[c];
                 }
-                const uint64_t main_cap_bytes = (T >= 512 && fast_ids.size() >= 2) ? 0 : (128ull << 20);
+                const uint64_t main_cap_bytes = (x_f16_ != nullptr && fast_ids.size() >= 2) ? 0 : (128ull << 20);
                 uint64_t main_ram_bytes = 0;
                 for (const ActiveExp& ae : ram_list) {
                     const double ew = exp_work_f(ae.ne);
@@ -305,7 +304,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                             best_c = (int) c;
                         }
                     }
-                    if (best_c >= 0 && (main_ram_bytes >= main_cap_bytes || T >= 512)) {
+                    if (best_c >= 0 && (main_ram_bytes >= main_cap_bytes || x_f16_ != nullptr)) {
                         mpeer_lists[(size_t) best_c].push_back(ae);
                         peer_time[(size_t) best_c] = best_t;
                     } else {
@@ -336,10 +335,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 }
             }
         }
-        // For medium chunks (256 <= T < 512), pull tiny fused experts out of peers only when unlocking FP16 x saves
-        // more P2P bytes than copying those few tiny blobs; for T >= 512, FP16 broadcast saves hundreds of MB across
-        // all 6 peers so peers keep their local experts and run the exact same FP16 dequant+GEMM path as ne > 24.
-        if (x_f16_ != nullptr && T >= 256 && T < 512) {
+        // For medium chunks (256 <= T < 512) when no peer is already fp16_x_only, pull tiny fused experts out of peers
+        // only when unlocking FP16 x saves more P2P bytes than copying those few tiny blobs; when any peer is
+        // fp16_x_only, FP16 broadcast is already active so keeping experts local on peers avoids PCIe blob traffic.
+        bool any_mpeer_f16_only = false;
+        for (size_t c = 0; c < n_mpeers; ++c)
+            if (msp[c] && msp[c]->fp16_x_only()) any_mpeer_f16_only = true;
+        if (x_f16_ != nullptr && !any_mpeer_f16_only && T >= 256 && T < 512) {
             uint64_t fused_bytes = 0;
             size_t n_active = 0;
             for (size_t c = 0; c < n_mpeers; ++c) {
