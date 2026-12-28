@@ -449,10 +449,16 @@ class EngineBatch:
                         while not self.slot_q[slot].empty():
                             self.slot_q[slot].get_nowait()
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
-                            # A peer handing its prompt to the engine has not joined _take_control yet.
-                            # Include it in the first admission without delaying a lone request.
+                            # A peer handing its prompt to the engine (or holding a prompt permit before acquiring a
+                            # slot) has not joined self.waiting yet. Include it so burst request #1 packs with its
+                            # peers without delaying a truly lone request (where permits_live == sum(slot_busy) == 1).
+                            permits_live = sum(born == self.gen for born in getattr(self, "prompt_permits", {}).values())
                             incoming = (not out and self.info.get("continuous") and self.batch > 1
-                                        and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
+                                        and sum(self.slot_busy) == 1
+                                        and (self.prompt_lock.locked()
+                                             or getattr(self, "prompt_waiting", 0) > 0
+                                             or getattr(self, "prefix_waiting", 0) > 0
+                                             or permits_live > 1))
                             more = " more=1" if self.waiting or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")

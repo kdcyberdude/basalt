@@ -18,7 +18,7 @@ bool Session::batch_ready() const {
 // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     const int T = r.n_tokens;
-    if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
+    if (T > kMaxWindow || (!r.row_tokens && (r.next_token || r.logits) && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
         return false;
     }
@@ -33,7 +33,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
     const int T = r.n_tokens;
-    if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
+    if (T > kMaxWindow || (!r.row_tokens && (r.next_token || r.logits) && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
         return false;
     }
@@ -731,6 +731,17 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
 }
 
 bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
+    bool any_head = false;
+    for (int i = 0; i < v.n; ++i) {
+        if (v.head[i] > 0) {
+            any_head = true;
+            break;
+        }
+    }
+    if (!any_head) {
+        batch_head_approx_ = false;
+        return true;
+    }
     const DevTensor* head = m_.tensor("output.weight");
     if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
     const int n = (int) g_.n_embd;

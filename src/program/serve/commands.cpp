@@ -203,6 +203,14 @@ Flow Runtime::dispatch() {
             }
             return Flow::next;
         }
+        // BSTOP only flips bs[b].stop (never read by SplitPipe's stage-1 GPU worker), and BYIELD is a no-op
+        // during decode; handle both inline without draining SplitPipe and creating a 15-20ms bubble per stop.
+        if (line.rfind("BSTOP ", 0) == 0) {
+            const int b = std::atoi(line.c_str() + 6);
+            if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+            return Flow::next;
+        }
+        if (line.rfind("BYIELD", 0) == 0) return Flow::next;
         if (!drain_split_pipeline()) return Flow::error;
         if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
     } else {

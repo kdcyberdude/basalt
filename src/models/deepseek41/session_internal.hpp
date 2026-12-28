@@ -254,6 +254,14 @@ public:
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    // Fold short 1..16-token prompts (e.g. 2-token </think> wrap-up continuations) beside active/waiting slots into
+    // headless batch decode windows instead of running 12ms serial solo step_prompt_tokens passes one session at a time.
+    int prompt_fold_window() const override { return kMaxWindow; }
+    int prompt_fold_rows() const override { return kMaxWindow; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return 16; }
+    int64_t prompt_fold_turn_limit() const override { return 16; }
+    bool prompt_fold_headless() const override { return true; }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches, window ring and compressor state (its layer ops),

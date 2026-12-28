@@ -135,6 +135,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
         return {};
     }
+    if (!r.next_token && !r.logits && r.n_tokens <= kMaxWindow && dump_dir_.empty() &&
+        op_[0] && op_[0]->graph_capable() && (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()))) {
+        std::string err;
+        if (!step(r.tokens, r.n_tokens, r.pos, false, nullptr, nullptr, err)) return {model::Status::Error, err};
+        return {};
+    }
     for (int i = 0; i < r.n_tokens; ++i) {
         const bool last = i + 1 == r.n_tokens;
         std::string err;

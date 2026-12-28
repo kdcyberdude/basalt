@@ -75,6 +75,8 @@ struct Runtime::SplitPipe {
     bool spec_on = true;
     bool primed = false;
     bool pair_had_drafts = true;
+    bool pair_had_reading = false;
+    bool pair_had_fin = false;
     int pair_half = 0;
     int pair_tok = 0;
     Clock::time_point pair_t0{};
@@ -254,7 +256,7 @@ bool Runtime::batch_round() {
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots,
-                                  bool use_dcost) {
+                                  bool use_dcost, bool spec_on = true) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -265,7 +267,14 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (use_dcost && total_act > 1) {
+        if (!spec_on) {
+            spec_cap = n_local;
+            per_slot_cap = 1;
+            for (int i = 0; i < n_local; ++i) {
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], 1);
+                rows[(size_t) i] = wins[(size_t) i].T;
+            }
+        } else if (use_dcost && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
             const int most = std::max(1, sess0.max_window());
@@ -361,7 +370,8 @@ bool Runtime::batch_round() {
         return job;
     };
     // Phase A of completing a finished stage-1 job (runs while card 1 is idle, so grammar/logprobs/decode_kept are race-free).
-    const auto accept_job = [&](SplitPipeJob& job, DraftPlan& dp, int* accepted_tok = nullptr) -> bool {
+    const auto accept_job = [&](SplitPipeJob& job, DraftPlan& dp, int* accepted_tok = nullptr,
+                                bool* had_reading = nullptr, bool* had_fin = nullptr) -> bool {
         if (!job.res.ok()) return failed(job.res.message);
         std::vector<int> kept;
         kept.reserve(job.slots.size());
@@ -371,6 +381,8 @@ bool Runtime::batch_round() {
             job.wins[k].solo = job.n_act == 1;
             if (!slot_window_accept(b, job.wins[k])) return false;
             kept.push_back(job.wins[k].kept);
+            if (job.wins[k].reading && had_reading) *had_reading = true;
+            if (job.wins[k].fin != nullptr && had_fin) *had_fin = true;
             if (accepted_tok && !job.wins[k].reading) *accepted_tok += job.wins[k].kept;
             if (!job.spec_on) {
                 job.wins[k].want = 0;
@@ -409,9 +421,20 @@ bool Runtime::batch_round() {
     };
 
     // Steady-state split-pipeline continuation: an earlier microbatch is already running stage 1 on card 1.
+    const auto slot_heavy_reading = [&](int b) {
+        const BSlot& sl = bs[(size_t) b];
+        if (sl.pend.empty()) return false;
+        if (sl.gate) return true;
+        const basalt::model::ModelSession& s = slot_session(b);
+        const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
+        if ((int64_t) sl.pend.size() > fold_rows) return true;
+        if (sl.pend_check > sl.p && sl.pend_check - sl.p <= (int64_t) sl.pend.size()) return true;
+        return false;
+    };
     if (split_pipe_ && split_pipe_->has_inflight()) {
         std::vector<int> avail;
         bool any_reading = false;
+        bool any_heavy_reading = false;
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (split_pipe_->slot_inflight(b)) continue;
             if (bs[(size_t) b].active && bs[(size_t) b].stop) {
@@ -421,14 +444,17 @@ bool Runtime::batch_round() {
             }
             if (bs[(size_t) b].active && slot_ready(b)) {
                 avail.push_back(b);
-                if (!bs[(size_t) b].pend.empty()) any_reading = true;
+                if (!bs[(size_t) b].pend.empty()) {
+                    any_reading = true;
+                    if (slot_heavy_reading(b)) any_heavy_reading = true;
+                }
             }
         }
         const auto all_pipe_ok = [&](const std::vector<int>& ss) {
             return !ss.empty() && std::all_of(ss.begin(), ss.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });
         };
         const int cap = !avail.empty() ? slot_session(avail[0]).batch_rows() : 0;
-        if (!avail.empty() && !any_reading && all_pipe_ok(avail)) {
+        if (!avail.empty() && !any_heavy_reading && (cap > 0 || !any_reading) && all_pipe_ok(avail)) {
             if (cap <= 0) {
                 // Non-batching split model: pick the next slot round-robin after the in-flight one.
                 const int prev_slot = split_pipe_->cur->slots[0];
@@ -466,9 +492,15 @@ bool Runtime::batch_round() {
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
             const bool measured = slot_session(avail[0]).measured_rounds() && !o.reproducible;
-            const bool spec_bandit = measured && !full;
+            // At total_act >= cap (each microbatch >= cap/2 slots, e.g. c=64..128), drafting either overflows cap
+            // (draining SplitPipe!) or spends 13-26ms in draft_batch for <=1 draft/slot. Lock strictly to Arm 1!
+            const bool pipe_allow_spec = total_act < cap;
+            const bool spec_bandit = measured && !full && pipe_allow_spec;
             if (split_pipe_->pair_half == 0) {
-                if (split_pipe_->primed) {
+                if (!pipe_allow_spec) {
+                    split_pipe_->spec_on = false;
+                    split_pipe_->primed = false;
+                } else if (split_pipe_->primed) {
                     // Prime already called spolicy.draft(n_act) and set run_==0; keep that warmup pair intact
                     // instead of advancing run_ to 1 while prime's job_b still has zero drafts!
                     split_pipe_->primed = false;
@@ -478,11 +510,15 @@ bool Runtime::batch_round() {
                 split_pipe_->pair_t0 = step_t0;
                 split_pipe_->pair_tok = 0;
                 split_pipe_->pair_had_drafts = true;
+                split_pipe_->pair_had_reading = false;
+                split_pipe_->pair_had_fin = false;
             }
-            const bool spec = split_pipe_->spec_on;
-            const int micro_cap = spec ? pipeline_job_cap(cap, (int) avail.size(), total_act, full) : (int) avail.size();
+            if (any_reading) split_pipe_->pair_had_reading = true;
+            const bool spec = pipe_allow_spec && split_pipe_->spec_on;
+            const int micro_cap =
+                spec ? std::min(cap, pipeline_job_cap(cap, (int) avail.size(), total_act, full)) : (int) avail.size();
             const int share = pipeline_share_slots((int) avail.size(), total_act, full);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false, spec);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
@@ -503,7 +539,10 @@ bool Runtime::batch_round() {
                 if (prev_offered == 0) split_pipe_->pair_had_drafts = false;
                 DraftPlan dp;
                 int acc_tok = 0;
-                if (!accept_job(*prev, dp, &acc_tok)) return false;
+                bool prev_reading = false, prev_fin = false;
+                if (!accept_job(*prev, dp, &acc_tok, &prev_reading, &prev_fin)) return false;
+                if (prev_reading) split_pipe_->pair_had_reading = true;
+                if (prev_fin) split_pipe_->pair_had_fin = true;
                 if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
                     if (!draft_and_end_job(*prev, dp, /*card1_busy=*/false)) return false;
                     stats_lookups_begin();
@@ -516,7 +555,9 @@ bool Runtime::batch_round() {
                 split_pipe_->pair_tok += acc_tok;
                 if (++split_pipe_->pair_half >= 2) {
                     const double pair_ms = std::chrono::duration<double, std::milli>(Clock::now() - split_pipe_->pair_t0).count();
-                    const bool valid_obs = !split_pipe_->spec_on || split_pipe_->pair_had_drafts;
+                    const bool valid_obs = (!split_pipe_->spec_on || split_pipe_->pair_had_drafts) &&
+                                           !split_pipe_->pair_had_reading && !split_pipe_->pair_had_fin &&
+                                           pair_ms < 200.0;
                     if (spec_bandit && pair_ms > 0.0 && valid_obs) spolicy.observe(split_pipe_->pair_tok, pair_ms);
                     split_pipe_->pair_half = 0;
                 }
@@ -710,24 +751,29 @@ bool Runtime::batch_round() {
     // 1-row/slot rounds that skip draft_batch completely (arm 1), so high-concurrency MoE batches can drop the drafter
     // pass altogether whenever drafting does not beat plain decode.
     const bool bandits = measured && !dcost_on;
-    const bool spec_bandit = measured && !any_reading && !slot_session(act[0]).full_draft_windows(n_act);
-    const bool spec = !spec_bandit || spolicy.draft(n_act);
+    const bool any_heavy_act = std::any_of(act.begin(), act.end(), slot_heavy_reading);
+    const bool pipe_prime_ok = n_act >= 2 && !any_heavy_act && all_act_pipe_ok();
+    const bool pipe_lock_arm1 = pipe_prime_ok && n_act >= batch_cap;
+    const bool spec_bandit = measured && !any_reading && !slot_session(act[0]).full_draft_windows(n_act) && !pipe_lock_arm1;
+    const bool spec = pipe_lock_arm1 ? false : (!spec_bandit || spolicy.draft(n_act));
     const bool dcost_round = dcost_on && spec;
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_round);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_round, spec);
 
-    // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
-    if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
+    // Prime the 2-card split pipeline when >= 2 slots can split into two balanced microbatches.
+    if (pipe_prime_ok) {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             split_pipe_->spec_on = spec;
             split_pipe_->primed = true;
             split_pipe_->pair_had_drafts = true;
+            split_pipe_->pair_had_reading = any_reading;
+            split_pipe_->pair_had_fin = false;
             split_pipe_->pair_half = 0;
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);

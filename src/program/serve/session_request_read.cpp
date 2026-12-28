@@ -311,7 +311,7 @@ Flow SessionRequest::read_to(int64_t to) {
     int fw = rt_.session().prompt_fold_window();
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
-        bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
+        bool company = runtime_.admit_hold || rt_.batch_running();   // BGEN more=1 or active decoding slots
         for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
     }
