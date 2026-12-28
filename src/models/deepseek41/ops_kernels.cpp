@@ -79,7 +79,8 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     rope_[1] = rope_table_compressed(g_.comp_rope_base, g_.yarn_factor, g_.yarn_beta_fast, g_.yarn_beta_slow, g_.yarn_orig_ctx);
 
     const size_t max_rows = (size_t) ctx_ + 1;
-    if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows))) return oom(err);
+    iws_bytes_ = indexer_workspace_bytes((int) max_rows);
+    if (!shared_scratch() || !shared_iws(iws_bytes_)) return oom(err);
     if (cudaHostAlloc((void**) &h_pos_, (size_t) nl * kPosStride * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
     return true;
 }
@@ -98,8 +99,8 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->q, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->attn, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
-            !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(std::min(R, 32), kTopK) + 64) * 4) ||
-            !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
+            !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(std::min(R, 64), kTopK) + 64) * 4) ||
+            !c->alloc(&c->cws, std::max(compress_workspace_bytes(), compress_segs_workspace_bytes(std::min(R, kMaxSegs)))) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
             !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
@@ -372,13 +373,19 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
     }
     if (!ensure_positions(pos + T, err)) return false;
     if (lent_here_) {
-        // the caches took the tier's slots: what is left above the reserve goes back to it now, as no prompt path
-        // closes after a short read
+        // the caches took the tier's slots: only sync and reclaim when substantial excess VRAM remains above
+        // free_floor (e.g. after lend_all) and no shared short-prompt workspace is live, avoiding wasted
+        // cudaDeviceSynchronize stalls and 0.00 GiB reclaim spam after tight partial_lend calls.
         lent_here_ = false;
-        std::string e;
-        cudaDeviceSynchronize();
-        if (!tier_->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        tier_->grow();
+        size_t free_b = 0, total_b = 0;
+        if (!m_.shared_prefill() && tier_ &&
+            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b > tier_->free_floor() + (96ull << 20)) {
+            std::string e;
+            cudaDeviceSynchronize();
+            if (!tier_->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            tier_->grow();
+        }
     }
     if (!ensure_tier(err)) return false;
     commit_window(pos, stream);

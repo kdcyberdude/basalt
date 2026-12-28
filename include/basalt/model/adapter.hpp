@@ -330,6 +330,9 @@ public:
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
+    /// Marks whether speculative drafting is disabled for the current batch arm (e.g. high-concurrency Arm 1),
+    /// allowing sessions to skip drafter feature taps and per-session KV injection until drafting resumes.
+    virtual void set_skip_draft_features(bool) {}
     /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
     /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
     virtual Result round_begin(int running) {

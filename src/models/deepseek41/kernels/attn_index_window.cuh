@@ -338,5 +338,104 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
     }
 }
 
+// Batched single-row compress across `n_segs` distinct segments (1 block per segment, identical math to compress_kernel
+// with n_tokens = 1).
+__global__ void compress_segs_kernel(const float* __restrict__ ckv, const float* __restrict__ csc,
+                                     const int32_t* __restrict__ pos, int ratio, float eps,
+                                     const float* __restrict__ norm_w, const float* __restrict__ freq,
+                                     CompressBatchSegs segs, float* __restrict__ comp_pre,
+                                     int32_t* __restrict__ row_of, bool packed) {
+    __shared__ float sh[kLatent];
+    __shared__ float red[32];
+    const int t = blockIdx.x, c = threadIdx.x;
+    float* state_kv = segs.state_kv[t];
+    float* state_score = segs.state_score[t];
+    uint8_t* comp_kv = segs.comp_kv[t];
+    float kv[2], sc[2];
+    kv[0] = state_kv[c];
+    sc[0] = state_score[c];
+    kv[1] = ratio > 1 ? state_kv[kLatent + c] : 0.f;
+    sc[1] = ratio > 1 ? state_score[kLatent + c] : 0.f;
+    const int p = pos[t];
+    const int slot = p % ratio;
+    const float nkv = ckv[(size_t) t * kLatent + c];
+    const float nsc = csc ? csc[(size_t) t * kLatent + c] : 0.f;
+    if (slot == 0) { kv[0] = nkv; sc[0] = nsc; } else { kv[1] = nkv; sc[1] = nsc; }
+    const bool close = (p + 1) % ratio == 0;
+    if (c == 0) row_of[t] = close ? p / ratio : kNoRow;
+    if (close) {
+        float m = sc[0];
+        if (ratio > 1) m = fmaxf(m, sc[1]);
+        float den = 0.f, num = 0.f;
+        for (int j = 0; j < ratio; ++j) {
+            const float e = expf(sc[j] - m);
+            den += e;
+            num += kv[j] * e;
+        }
+        const float comp = num / den;
+        const float ss = block_sum(comp * comp, red);
+        const float y = comp * (1.0f / sqrtf(ss / kLatent + eps)) * norm_w[c];
+        comp_pre[(size_t) t * kLatent + c] = y;
+        sh[c] = y;
+        __syncthreads();
+        float o = y;
+        if (c >= kLatent - kRopeDim) {
+            const int pr = (c - (kLatent - kRopeDim)) >> 1;
+            float x0 = sh[kLatent - kRopeDim + 2 * pr], x1 = sh[kLatent - kRopeDim + 2 * pr + 1];
+            rotate_pair(x0, x1, (float) (p + 1 - ratio), freq[pr]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_comp(o, c, comp_kv, (size_t) (p / ratio), packed);
+    }
+    state_kv[c] = kv[0];
+    state_score[c] = sc[0];
+    if (ratio > 1) {
+        state_kv[kLatent + c] = kv[1];
+        state_score[kLatent + c] = sc[1];
+    }
+}
+
+__global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
+index_key_segs_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
+                      const int32_t* __restrict__ pos, int ratio, float eps,
+                      const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
+                      const float* __restrict__ freq, CompressBatchSegs segs, bool packed) {
+    const int t = blockIdx.y;
+    const int row = row_of[t];
+    uint8_t* comp_ik = segs.comp_ik[t];
+    if (row < 0 || !comp_ik) return;
+    cg::cluster_group cl = cg::this_cluster();
+    const int rank = (int) cl.block_rank();
+    __shared__ float x[kLatent];
+    __shared__ float part[kKeyRows];
+    __shared__ float y[kIdxDim];
+    __shared__ float red[32];
+    for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = comp_pre[(size_t) t * kLatent + i];
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const float p = index_key_row(w, x, rank * kKeyRows + warp);
+    if ((threadIdx.x & 31) == 0) part[warp] = p;
+    cl.sync();
+    if (rank == 0 && threadIdx.x < kIdxDim) y[threadIdx.x] = cl.map_shared_rank(part, threadIdx.x / kKeyRows)[threadIdx.x % kKeyRows];
+    cl.sync();
+    if (rank != 0) return;
+    const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
+    const float ss = block_sum(v * v, red);
+    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
+    if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x < kIdxDim) {
+        const int c = threadIdx.x;
+        float o = y[c];
+        if (c >= kIdxDim - kRopeDim) {
+            const int pr = (c - (kIdxDim - kRopeDim)) >> 1;
+            float x0 = y[kIdxDim - kRopeDim + 2 * pr], x1 = y[kIdxDim - kRopeDim + 2 * pr + 1];
+            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[pr]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_idx(o, c, comp_ik, (size_t) row, packed);
+    }
+}
+
 }  // namespace
 }  // namespace basalt::models::deepseek41

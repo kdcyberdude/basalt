@@ -825,11 +825,283 @@ __global__ void block_max_kernel(const float* __restrict__ scores, const int32_t
     const int n_eff = eff_rows(pos, gridDim.y, ratio, n_comp);
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= (n_eff + block_size - 1) / block_size) return;
+    const int nv = min(n_comp, (pos[t] + 1) / ratio);
     float m = -INFINITY;
-    for (int j = b * block_size; j < min(n_eff, (b + 1) * block_size); ++j) m = fmaxf(m, scores[(size_t) t * n_comp + j]);
-    const int nv = (pos[t] + 1) / ratio;
+    const int j_hi = min(nv, (b + 1) * block_size);
+    for (int j = b * block_size; j < j_hi; ++j) m = fmaxf(m, scores[(size_t) t * n_comp + j]);
     if (nv > 0 && (nv - 1) / block_size == b) m += 1e30f;
     bscore[(size_t) t * n_blk + b] = m;
+}
+
+// Multi-segment batched variants of idx_score_l2_tc_kernel (Fp8) and idx_score_l2_fp16_tc_kernel (Fp16):
+// each row blockIdx.y reads its own segment's comp_ik pointer via `segs` (identical arithmetic to single-segment).
+__global__ void __launch_bounds__(kL2Threads, 4) idx_score_l2_tc_batch_kernel(
+    const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
+    IdxBatchSegs segs, int row_off, int n_comp, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
+    float* __restrict__ scores) {
+    extern __shared__ __align__(128) unsigned char l2_smem[];
+    uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_smem);
+    float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kTcRows * kIdxRowWords);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int half = warp & 1;
+    const int n_half = warp >> 1;
+    const int t = blockIdx.y;
+    const int tg = row_off + t;
+    const uint8_t* ik = segs.comp_ik[segs.row_seg[tg]];
+
+    const int nv = min(n_comp, (pos[t] + 1) / ratio);
+    const int n_blk = (nv + block_size - 1) / block_size;
+    const int cn = cand_ids ? cand_n[t] : n_blk;
+    const bool all_blks = !cand_ids || cn >= n_blk;
+    const int n_cand = all_blks ? nv : (cn * block_size);
+    if (blockIdx.x * kTcRows >= n_cand) return;
+
+    const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+    uint32_t a0[4], a1[4], sfa0, sfa1;
+    load_q_mxfp4(iq, t, half, true, a0, a1, sfa0, sfa1);
+    const float w0 = iw[t * kIdxHeads + half * 16 + group] * w_scale;
+    const float w1 = iw[t * kIdxHeads + half * 16 + group + 8] * w_scale;
+
+    float* out_row = scores + (size_t) t * n_comp;
+
+    auto load_b = [&](int stage_idx, int tile_base) {
+        constexpr int kLoadIters = (kTcRows * kIdxRowChunks + kL2Threads - 1) / kL2Threads;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(Bs + stage_idx * (kTcRows * kIdxRowWords));
+#pragma unroll
+        for (int u = 0; u < kLoadIters; ++u) {
+            const int i = tid + u * kL2Threads;
+            if (i < kTcRows * kIdxRowChunks) {
+                const int r = i / kIdxRowChunks;
+                const int c = i - r * kIdxRowChunks;
+                const int ci = tile_base + r;
+                int j = -1;
+                if (ci < n_cand) j = all_blks ? ci : (cids[ci / block_size] * block_size + (ci % block_size));
+                const bool ok = (j >= 0 && j < nv);
+                cp_async16_z(dst + r * kIdxRowBytes + c * 16,
+                             ik + (size_t) (ok ? j : 0) * kIdxRowBytes + c * 16,
+                             ok ? 16 : 0);
+            }
+        }
+    };
+
+    const int tile_stride = gridDim.x * kTcRows;
+    load_b(0, blockIdx.x * kTcRows);
+    cp_commit();
+    int stage = 0;
+
+    for (int base = blockIdx.x * kTcRows; base < n_cand; base += tile_stride) {
+        const int cur = stage;
+        const int nxt = stage ^ 1;
+        const int next_base = base + tile_stride;
+        if (next_base < n_cand) load_b(nxt, next_base);
+        cp_commit();
+        cp_wait<1>();
+        __syncthreads();
+
+        float acc[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+
+        const int n_base = n_half * 32;
+        const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const uint32_t* br = Bcur + (n_base + n * 8 + group) * kIdxRowWords;
+            const uint32_t sfb = br[16];
+            const uint32_t b0 = br[tig];
+            const uint32_t b1 = br[4 + tig];
+            mma16864_mxfp4(acc[n], a0, b0, b1, sfa0, sfb & 0xffffu);
+            const uint32_t b2 = br[8 + tig];
+            const uint32_t b3 = br[12 + tig];
+            mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
+        }
+
+        float s_even[4], s_odd[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
+            float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
+            se += __shfl_xor_sync(0xffffffffu, se, 16);
+            so += __shfl_xor_sync(0xffffffffu, so, 16);
+            se += __shfl_xor_sync(0xffffffffu, se, 8);
+            so += __shfl_xor_sync(0xffffffffu, so, 8);
+            se += __shfl_xor_sync(0xffffffffu, se, 4);
+            so += __shfl_xor_sync(0xffffffffu, so, 4);
+            s_even[n] = se;
+            s_odd[n] = so;
+        }
+        if (half == 0 && lane < 4) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                part[n_base + n * 8 + lane * 2] = s_even[n];
+                part[n_base + n * 8 + lane * 2 + 1] = s_odd[n];
+            }
+        }
+        __syncthreads();
+        if (half == 1 && lane < 4) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int jj0 = n_base + n * 8 + lane * 2;
+                const int ci0 = base + jj0;
+                if (ci0 < n_cand) {
+                    const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
+                    out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+                }
+                const int ci1 = ci0 + 1;
+                if (ci1 < n_cand) {
+                    const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
+                    out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                }
+            }
+        }
+        stage ^= 1;
+    }
+    cp_wait<0>();
+}
+
+__global__ void __launch_bounds__(kL2Threads, 4) idx_score_l2_fp16_tc_batch_kernel(
+    const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
+    IdxBatchSegs segs, int row_off, int n_comp, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
+    float* __restrict__ scores) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using basalt::kernels::mxmma::mma_f16_k16;
+    extern __shared__ __align__(128) unsigned char l2_fp16_smem[];
+    uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_fp16_smem);
+    float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kFp16Rows * kFp16SmemWords);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int half = warp & 1;
+    const int n_half = warp >> 1;
+    const int t = blockIdx.y;
+    const int tg = row_off + t;
+    const uint8_t* ik = segs.comp_ik[segs.row_seg[tg]];
+
+    const int nv = min(n_comp, (pos[t] + 1) / ratio);
+    const int n_blk = (nv + block_size - 1) / block_size;
+    const int cn = cand_ids ? cand_n[t] : n_blk;
+    const bool all_blks = !cand_ids || cn >= n_blk;
+    const int n_cand = all_blks ? nv : (cn * block_size);
+    if (blockIdx.x * kFp16Rows >= n_cand) return;
+
+    const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+    uint32_t a_hi[8][4], a_lo[8][4];
+    float s0 = 1.0f, s1 = 1.0f;
+    load_q_fp16_split(iq, t, half, true, a_hi, a_lo, s0, s1);
+    const float w0 = iw[t * kIdxHeads + half * 16 + group] * w_scale * s0;
+    const float w1 = iw[t * kIdxHeads + half * 16 + group + 8] * w_scale * s1;
+
+    float* out_row = scores + (size_t) t * n_comp;
+
+    auto load_b = [&](int stage_idx, int tile_base) {
+        constexpr int kLoadIters = (kFp16Rows * kFp16RowChunks + kL2Threads - 1) / kL2Threads;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(Bs + stage_idx * (kFp16Rows * kFp16SmemWords));
+#pragma unroll
+        for (int u = 0; u < kLoadIters; ++u) {
+            const int i = tid + u * kL2Threads;
+            if (i < kFp16Rows * kFp16RowChunks) {
+                const int r = i >> 4;
+                const int c = i & 15;
+                const int ci = tile_base + r;
+                int j = -1;
+                if (ci < n_cand) j = all_blks ? ci : (cids[ci / block_size] * block_size + (ci % block_size));
+                const bool ok = (j >= 0 && j < nv);
+                cp_async16_z(dst + r * kFp16SmemBytes + c * 16,
+                             ik + (size_t) (ok ? j : 0) * kFp16RowBytes + c * 16,
+                             ok ? 16 : 0);
+            }
+        }
+    };
+
+    const int tile_stride = gridDim.x * kFp16Rows;
+    load_b(0, blockIdx.x * kFp16Rows);
+    cp_commit();
+    int stage = 0;
+
+    for (int base = blockIdx.x * kFp16Rows; base < n_cand; base += tile_stride) {
+        const int cur = stage;
+        const int nxt = stage ^ 1;
+        const int next_base = base + tile_stride;
+        if (next_base < n_cand) load_b(nxt, next_base);
+        cp_commit();
+        cp_wait<1>();
+        __syncthreads();
+
+        float acc[2][4];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+
+        const int n_base = n_half * 16;
+        const uint32_t* Bcur = Bs + cur * (kFp16Rows * kFp16SmemWords);
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint32_t* br = Bcur + (n_base + n * 8 + group) * kFp16SmemWords;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t b0 = br[k * 8 + tig];
+                const uint32_t b1 = br[k * 8 + 4 + tig];
+                float pk[4] = {};
+                mma_f16_k16(pk, a_lo[k], b0, b1, pk);
+                mma_f16_k16(pk, a_hi[k], b0, b1, pk);
+                acc[n][0] += pk[0];
+                acc[n][1] += pk[1];
+                acc[n][2] += pk[2];
+                acc[n][3] += pk[3];
+            }
+        }
+
+        float s_even[2], s_odd[2];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
+            float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
+            se += __shfl_xor_sync(0xffffffffu, se, 16);
+            so += __shfl_xor_sync(0xffffffffu, so, 16);
+            se += __shfl_xor_sync(0xffffffffu, se, 8);
+            so += __shfl_xor_sync(0xffffffffu, so, 8);
+            se += __shfl_xor_sync(0xffffffffu, se, 4);
+            so += __shfl_xor_sync(0xffffffffu, so, 4);
+            s_even[n] = se;
+            s_odd[n] = so;
+        }
+        if (half == 0 && lane < 4) {
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                part[n_base + n * 8 + lane * 2] = s_even[n];
+                part[n_base + n * 8 + lane * 2 + 1] = s_odd[n];
+            }
+        }
+        __syncthreads();
+        if (half == 1 && lane < 4) {
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const int jj0 = n_base + n * 8 + lane * 2;
+                const int ci0 = base + jj0;
+                if (ci0 < n_cand) {
+                    const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
+                    out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+                }
+                const int ci1 = ci0 + 1;
+                if (ci1 < n_cand) {
+                    const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
+                    out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                }
+            }
+        }
+        stage ^= 1;
+    }
+    cp_wait<0>();
+#endif
 }
 
 __global__ void mark_blocks_kernel(const int32_t* __restrict__ cand, const int32_t* __restrict__ cand_n, int n_blk,

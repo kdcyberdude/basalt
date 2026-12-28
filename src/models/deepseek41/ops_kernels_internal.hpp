@@ -388,6 +388,7 @@ private:
     cudaStream_t br_[2] = {nullptr, nullptr};
     cudaEvent_t br_ev_[6] = {};
     void *xq_ = nullptr, *xq2_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    size_t iws_bytes_ = 0;
     std::shared_ptr<void> iws_hold_;   // the card's shared workspace iws_ points into
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_xf32_ = nullptr, *ex_scr_ = nullptr;

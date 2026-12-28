@@ -39,7 +39,14 @@ bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& e
     }
     core::OnDevice on0(cs_[0].dev);
     err_.clear();
-    if (!flush_features(r.pos, err_) || !batch_prologue(r.tokens, T, r.pos, /*card0_only=*/true)) {
+    if (skip_draft_features_) {
+        feat_n_ = 0;
+        staged_ = false;
+    } else if (!flush_features(r.pos, err_)) {
+        err = err_.empty() ? "deepseek41: the batch window failed" : err_;
+        return false;
+    }
+    if (!batch_prologue(r.tokens, T, r.pos, /*card0_only=*/true)) {
         err = err_.empty() ? "deepseek41: the batch window failed" : err_;
         return false;
     }
@@ -111,9 +118,12 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const Session* lead = static_cast<const Session*>(v.ss[0]);
     const int h = v.head[i];
     const size_t V = (size_t) g_.n_vocab;
-    if (drafter_) {
+    if (drafter_ && !skip_draft_features_) {
         feat_pos0_ = r.pos;
         feat_n_ = r.n_tokens;
+    } else if (drafter_) {
+        feat_n_ = 0;
+        staged_ = false;
     }
     if (h == 0) return;
     const int row0_h = sg.row0 + sg.rows - h;
@@ -625,7 +635,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 }
             }
         }
-        if (drafter_) {
+        if (drafter_ && !skip_draft_features_) {
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
             // last window's taps to have crossed the cut
             if (il == feat_first_on_[(size_t) card]) {
@@ -695,7 +705,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
-        if (drafter_ && il == feat_last_) {
+        if (drafter_ && !skip_draft_features_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
             Session* s = seg(v.n - 1);

@@ -122,6 +122,22 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
 /// Folds the first `n_accepted` tokens of the last compress_window call (same `pos`, `workspace`) into the state.
 void compress_window_commit(const CompressArgs& a, const int32_t* pos, int n_accepted, void* workspace, void* stream);
 
+/// Per-segment state & cache pointers for single-row ragged compress_segs_batch (1..kMaxSegs segments, 1 row each).
+struct CompressBatchSegs {
+    float* state_kv[kMaxSegs] = {};
+    float* state_score[kMaxSegs] = {};
+    uint8_t* comp_kv[kMaxSegs] = {};
+    uint8_t* comp_ik[kMaxSegs] = {};
+};
+static_assert(sizeof(CompressBatchSegs) <= 4096, "CompressBatchSegs must fit in CUDA kernel parameter space");
+
+/// Bytes of device workspace compress_segs_batch() needs for up to max_segs segments.
+size_t compress_segs_workspace_bytes(int max_segs);
+
+/// Batched single-row compress() across `n_segs` distinct segments in one GEMM + compress + index_key sequence.
+void compress_segs_batch(const CompressArgs& a, const CompressBatchSegs& segs, const float* x, const int32_t* pos,
+                         int n_segs, void* workspace, void* stream);
+
 
 // ---- indexer --------------------------------------------------------------------------------------------------
 
@@ -171,6 +187,21 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
 /// with `0..nb-1` (padded with `-1`), `cand_n[r] = nb`. Bitwise identical to running `indexer_select`.
 void indexer_fill_all(const int32_t* pos, int n_rows, int ratio, int n_comp_cap, int block_size,
                       int32_t* out_ids, int32_t* out_n, int32_t* cand_ids, int32_t* cand_n, void* stream);
+
+/// Per-segment index key pointers for ragged multi-segment indexer_batch_rank (1..kMaxRows rows, 1..kMaxSegs segments).
+struct IdxBatchSegs {
+    const uint8_t* comp_ik[kMaxSegs] = {};
+    uint8_t row_seg[kMaxRows] = {};
+};
+static_assert(sizeof(IdxBatchSegs) <= 4096, "IdxBatchSegs must fit in CUDA kernel parameter space");
+
+/// Batched indexer head-weights projection across all `n_rows` rows into the head of `workspace`.
+void indexer_batch_weights(const IndexerArgs& a, const float* x, int n_rows, void* workspace, void* stream);
+
+/// Batched multi-segment indexer query projection, RoPE, scoring, and top-k across all `n_rows` rows in `segs`,
+/// reusing the pre-allocated indexer workspace of `ws_bytes` bytes (slicing over rows only if n_rows * n_comp exceeds it).
+void indexer_batch_rank(const IndexerArgs& a, const IdxBatchSegs& segs, const float* qr, const int32_t* pos,
+                        int n_rows, size_t ws_bytes, void* workspace, void* stream);
 
 /// The K highest finite scores of one token (ties to the lower row), row ids ascending, `out` padded with -1 to out_ld.
 /// `n` rows are the buffer's capacity and pos[0] says how many are visible, as for the indexer. With `workspace`

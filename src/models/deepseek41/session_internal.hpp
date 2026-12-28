@@ -262,6 +262,7 @@ public:
     bool measured_rounds() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
+    void set_skip_draft_features(bool on) override { skip_draft_features_ = on; }
 
 protected:
     const char* batch_name() const override { return "deepseek41"; }
@@ -489,7 +490,8 @@ private:
     int head_ = 0;                    // the card that runs the last layer, the head and the draws
     bool split_ = false;
     bool peer_ = false;               // the cards can copy to each other's memory directly
-    bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
+    bool split_pipe_overlap_ = false;
+    bool skip_draft_features_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
     float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
     float* hand_coef_ = nullptr;

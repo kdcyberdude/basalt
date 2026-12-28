@@ -172,6 +172,7 @@ bool Runtime::drain_split_pipeline() {
     if (!split_pipe_ || !split_pipe_->has_inflight()) return true;
     std::unique_ptr<SplitPipeJob> job = split_pipe_->wait_stage1();
     if (!job) return true;
+    for (basalt::model::ModelSession* s : job->ss) s->set_skip_draft_features(false);
     if (!job->res.ok()) {
         emit_err("%s", job->res.message.c_str());
         return false;
@@ -478,6 +479,7 @@ bool Runtime::batch_round() {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 next_job->spec_on = spec;
+                for (basalt::model::ModelSession* s : next_job->ss) s->set_skip_draft_features(!spec);
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
                 const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
@@ -643,6 +645,8 @@ bool Runtime::batch_round() {
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
             job_a->spec_on = spec;
             job_b->spec_on = spec;
+            for (basalt::model::ModelSession* s : job_a->ss) s->set_skip_draft_features(!spec);
+            for (basalt::model::ModelSession* s : job_b->ss) s->set_skip_draft_features(!spec);
             stats_lookups_begin();
             if (const basalt::model::Result r0 =
                     job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());
@@ -667,6 +671,7 @@ bool Runtime::batch_round() {
         }
     }
 
+    for (const int b : act) slot_session(b).set_skip_draft_features(false);
     std::vector<std::vector<size_t>> groups =
         bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
     if (any_reading) {

@@ -120,6 +120,11 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             }
         }
     }
+    const bool batch_index = indexing && !all_idx_short && n_segs > 1 && R <= kMaxRows && iws_bytes_ > 0;
+    int max_vis_batch = 1;
+    if (batch_index) {
+        for (int i = 0; i < n_segs; ++i) max_vis_batch = std::max(max_vis_batch, seg_vis[i]);
+    }
     IndexerArgs ia;
     const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
         ia.n_comp = std::max(1, seg_vis[i]);
@@ -159,11 +164,26 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
                 return false;
             }
-            for (int i = 0; i < n_segs; ++i) {
-                const CompressArgs ca = seg[i]->compress_args(il);
-                const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
-                else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
+            bool all_single = (n_segs > 1 && n_segs <= kMaxSegs && R == n_segs);
+            for (int i = 0; i < n_segs && all_single; ++i)
+                if (nr[i] != 1) all_single = false;
+            if (all_single) {
+                CompressBatchSegs cbs;
+                for (int i = 0; i < n_segs; ++i) {
+                    cbs.state_kv[i] = seg[i]->st_kv_[il];
+                    cbs.state_score[i] = seg[i]->st_sc_[il];
+                    cbs.comp_kv[i] = seg[i]->comp_kv_[il];
+                    cbs.comp_ik[i] = seg[i]->comp_ik_[il];
+                }
+                const CompressArgs ca = seg[0]->compress_args(il);
+                compress_segs_batch(ca, cbs, x, qpos, n_segs, cws_, br_[1]);
+            } else {
+                for (int i = 0; i < n_segs; ++i) {
+                    const CompressArgs ca = seg[i]->compress_args(il);
+                    const float* xs = x + (size_t) row0[i] * kAttnEmbd;
+                    if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+                    else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
+                }
             }
         }
         if (indexing) {
@@ -184,6 +204,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 const bool l1 = ia.mode == IndexMode::Level1;
                 indexer_fill_all(qpos, R, ratio, full_comp, l1 ? ia.block_size : 0, ids_, idn_,
                                  l1 ? cand_ : nullptr, l1 ? cand_n_ : nullptr, br_[1]);
+            } else if (batch_index) {
+                ia.n_comp = max_vis_batch;
+                indexer_batch_weights(ia, x, R, iws_, br_[1]);
             } else if (!eager || seg_vis[0] > kTopK) {
                 index_seg(0);
             }
@@ -207,17 +230,31 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
-        const bool l1 = ia.mode == IndexMode::Level1;
-        for (int i = 0; i < n_segs; ++i) {
-            if (eager && seg_vis[i] <= kTopK) {
-                indexer_fill_all(dpos(i), nr[i], ratio, full_comp, l1 ? ia.block_size : 0,
-                                 ids_ + (size_t) row0[i] * kTopK, idn_ + row0[i],
-                                 l1 ? cand_ + (size_t) row0[i] * kMaxCandBlocks : nullptr,
-                                 l1 ? cand_n_ + row0[i] : nullptr, br_[1]);
-                continue;
+        if (batch_index) {
+            IdxBatchSegs ibs;
+            for (int i = 0; i < n_segs; ++i) {
+                ibs.comp_ik[i] = seg[i]->comp_ik_[ks];
+                for (int t = 0; t < nr[i]; ++t) ibs.row_seg[row0[i] + t] = (uint8_t) i;
             }
-            if (i > 0) index_seg(i);
-            indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+            ia.n_comp = max_vis_batch;
+            ia.cand_ids = cand_;
+            ia.cand_n = cand_n_;
+            ia.out_ids = ids_;
+            ia.out_n = idn_;
+            indexer_batch_rank(ia, ibs, qr_, qpos, R, iws_bytes_, iws_, br_[1]);
+        } else {
+            const bool l1 = ia.mode == IndexMode::Level1;
+            for (int i = 0; i < n_segs; ++i) {
+                if (eager && seg_vis[i] <= kTopK) {
+                    indexer_fill_all(dpos(i), nr[i], ratio, full_comp, l1 ? ia.block_size : 0,
+                                     ids_ + (size_t) row0[i] * kTopK, idn_ + row0[i],
+                                     l1 ? cand_ + (size_t) row0[i] * kMaxCandBlocks : nullptr,
+                                     l1 ? cand_n_ + row0[i] : nullptr, br_[1]);
+                    continue;
+                }
+                if (i > 0) index_seg(i);
+                indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+            }
         }
     }
     if (touched(il, At::Qb)) {   // and before the heads' rotation
@@ -282,7 +319,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 ba.row_local[row0[i] + t] = (uint8_t) t;
             }
         }
-        sparse_mqa_batch(ba, std::min(m_.batch_rows(), 32), mws_, stream);
+        sparse_mqa_batch(ba, std::min(m_.batch_rows(), 64), mws_, stream);
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};

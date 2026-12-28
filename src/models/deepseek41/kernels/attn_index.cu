@@ -179,6 +179,33 @@ void compress_window_commit(const CompressArgs& a, const int32_t* pos, int n_acc
     check_launch("compress_window_commit");
 }
 
+size_t compress_segs_workspace_bytes(int max_segs) {
+    return (size_t) std::max(1, max_segs) * (3 * kLatent * sizeof(float) + sizeof(int32_t)) + 256;
+}
+
+void compress_segs_batch(const CompressArgs& a, const CompressBatchSegs& segs, const float* x, const int32_t* pos,
+                         int n_segs, void* workspace, void* stream) {
+    if (n_segs < 1 || n_segs > kMaxSegs || (a.ratio != 1 && a.ratio != 2))
+        throw std::invalid_argument("compress_segs_batch: bad args");
+    cudaStream_t s = as_stream(stream);
+    float* ckv = static_cast<float*>(workspace);
+    float* csc = ckv + (size_t) n_segs * kLatent;
+    float* pre = csc + (size_t) n_segs * kLatent;
+    int32_t* row_of = reinterpret_cast<int32_t*>(pre + (size_t) n_segs * kLatent);
+    gemm_bf16(a.w_kv, x, n_segs, a.n_embd, kLatent, ckv, stream);
+    if (a.ratio > 1) gemm_bf16(a.w_gate, x, n_segs, a.n_embd, kLatent, csc, stream);
+    compress_segs_kernel<<<n_segs, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio, a.rms_eps,
+                                                    a.norm_w, a.rope_freq, segs, pre, row_of,
+                                                    a.format == CacheFormat::Fp8);
+    check_launch("compress_segs_batch");
+    if (a.w_idx_k) {
+        index_key_segs_kernel<<<dim3(kKeyBlocks, n_segs), 32 * kKeyRows, 0, s>>>(
+            pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k, a.idx_k_norm_w, a.rope_freq, segs,
+            a.format == CacheFormat::Fp8);
+        check_launch("index_key_segs");
+    }
+}
+
 
 namespace {
 struct IdxWs {
@@ -334,6 +361,100 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     }
     select_top(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0, w.sel, n_tokens, s);
     check_launch("idx_topk");
+}
+
+void indexer_batch_weights(const IndexerArgs& a, const float* x, int n_rows, void* workspace, void* stream) {
+    if (n_rows < 1 || n_rows > kMaxRows || a.n_comp < 1)
+        throw std::invalid_argument("indexer_batch_weights: bad args");
+    gemm_bf16(a.w_proj, x, n_rows, a.n_embd, kIdxHeads, static_cast<float*>(workspace), stream);
+}
+
+void indexer_batch_rank(const IndexerArgs& a, const IdxBatchSegs& segs, const float* qr, const int32_t* pos,
+                        int n_rows, size_t ws_bytes, void* workspace, void* stream) {
+    if (n_rows < 1 || n_rows > kMaxRows || a.n_comp < 1)
+        throw std::invalid_argument("indexer_batch_rank: bad args");
+    cudaStream_t s = as_stream(stream);
+    const auto al256 = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+    uint8_t* base = static_cast<uint8_t*>(workspace);
+    size_t off = 0;
+    float* iw_all = reinterpret_cast<float*>(base + off);
+    off += al256((size_t) n_rows * kIdxHeads * sizeof(float));
+    float* iq_all = reinterpret_cast<float*>(base + off);
+    off += al256((size_t) n_rows * kIdxHeads * kIdxDim * sizeof(float));
+    gemm_bf16(a.w_q, qr, n_rows, 1280, kIdxHeads * kIdxDim, iq_all, stream);
+    idx_rope_round_kernel<<<dim3(n_rows, kIdxHeads), kIdxDim, 0, s>>>(iq_all, pos, a.rope_freq,
+                                                                      a.format == CacheFormat::Fp8);
+    check_launch("idx_rope_round_batch");
+
+    const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
+    const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
+    const size_t rem = ws_bytes > off ? ws_bytes - off : 0;
+    const size_t per_row = a.mode == IndexMode::Level2
+                               ? ((size_t) a.n_comp * sizeof(float))
+                               : ((size_t) a.n_comp * sizeof(float) +
+                                  (a.mode == IndexMode::Level1 ? (size_t) n_blk * sizeof(float) : 0) +
+                                  sel_stride(a.n_comp));
+    const size_t rem_eff = rem > 1024 ? rem - 1024 : 0;
+    if (per_row == 0 || rem_eff < per_row)
+        throw std::runtime_error("indexer_batch_rank: insufficient indexer workspace");
+    const int slice_cap = std::clamp<int>((int) (rem_eff / per_row), 1, n_rows);
+    const int sms = device_sms();
+    const int max_cand = a.mode == IndexMode::Level2
+                             ? std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size)
+                             : a.n_comp;
+
+    for (int r0 = 0; r0 < n_rows; r0 += slice_cap) {
+        const int sr = std::min(slice_cap, n_rows - r0);
+        size_t soff = off;
+        float* scores = reinterpret_cast<float*>(base + soff);
+        soff += al256((size_t) sr * (size_t) a.n_comp * sizeof(float));
+        float* bscore = nullptr;
+        if (a.mode == IndexMode::Level1) {
+            bscore = reinterpret_cast<float*>(base + soff);
+            soff += al256((size_t) sr * (size_t) n_blk * sizeof(float));
+        }
+        SelState* sel = reinterpret_cast<SelState*>(base + soff);
+        const float* iq = iq_all + (size_t) r0 * kIdxHeads * kIdxDim;
+        const float* iw = iw_all + (size_t) r0 * kIdxHeads;
+        const int32_t* pos_r = pos + r0;
+        const int32_t* cids_r = (a.mode == IndexMode::Level2 && a.cand_ids) ? (a.cand_ids + (size_t) r0 * kMaxCandBlocks) : nullptr;
+        const int32_t* cn_r = (a.mode == IndexMode::Level2 && a.cand_n) ? (a.cand_n + r0) : nullptr;
+
+        if (a.format == CacheFormat::Fp8) {
+            const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
+            const int target = std::max(1, (6 * sms + sr - 1) / sr);
+            const dim3 g(std::max(1, std::min(n_tiles, target)), sr);
+            idx_score_l2_tc_batch_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+                iq, iw, pos_r, segs, r0, a.n_comp, a.ratio, a.block_size, cids_r, cn_r, w_scale, scores);
+            check_launch("idx_score_l2_tc_batch");
+        } else {
+            const int n_tiles = (max_cand + kFp16Rows - 1) / kFp16Rows;
+            const int target = std::max(1, (4 * sms + sr - 1) / sr);
+            const dim3 g(std::max(1, std::min(n_tiles, target)), sr);
+            idx_score_l2_fp16_tc_batch_kernel<<<g, kL2Threads, kL2Fp16Smem, s>>>(
+                iq, iw, pos_r, segs, r0, a.n_comp, a.ratio, a.block_size, cids_r, cn_r, w_scale, scores);
+            check_launch("idx_score_l2_fp16_tc_batch");
+        }
+
+        if (a.mode == IndexMode::Level2) {
+            topk_l2_kernel<<<sr, kTopkThreads, 0, s>>>(
+                scores, a.n_comp, kTopK, a.out_ids + (size_t) r0 * kTopK, kTopK, a.out_n + r0, pos_r, a.ratio,
+                a.block_size, a.cand_ids + (size_t) r0 * kMaxCandBlocks, a.cand_n + r0);
+            check_launch("idx_topk_l2_batch");
+        } else {
+            if (a.mode == IndexMode::Level1) {
+                dim3 g((n_blk + 127) / 128, sr);
+                block_max_kernel<<<g, 128, 0, s>>>(scores, pos_r, a.n_comp, a.ratio, a.block_size, bscore);
+                select_top(bscore, n_blk, std::min(a.cand_blocks, kMaxCandBlocks),
+                           a.cand_ids + (size_t) r0 * kMaxCandBlocks, kMaxCandBlocks, a.cand_n + r0, pos_r, a.ratio,
+                           a.block_size, sel, sr, s);
+                check_launch("cand_blocks_batch");
+            }
+            select_top(scores, a.n_comp, kTopK, a.out_ids + (size_t) r0 * kTopK, kTopK, a.out_n + r0, pos_r, a.ratio,
+                       0, sel, sr, s);
+            check_launch("idx_topk_batch");
+        }
+    }
 }
 
 // ---- batched prompt entry points ------------------------------------------------------------------------------
